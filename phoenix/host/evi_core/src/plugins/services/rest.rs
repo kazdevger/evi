@@ -12,14 +12,17 @@ use crate::{
     log,
     plugins::{called, Loaded, LOADED},
 };
-use evi_plugin::{Bytes, FetchDone, RawRequest, RawResponse, Str};
+use evi_plugin::{
+    extensions::{discord::DiscordOp, Error},
+    Bytes, FetchDone, RawRequest, RawResponse, Str,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -517,11 +520,17 @@ fn without_challenge(body: &[u8]) -> Vec<u8> {
     kept.to_string().into_bytes()
 }
 
+/// Who hears the answer
+enum To {
+    Callback { user: usize, done: FetchDone },
+    /// `Event::Completed`, for a message operation with this tag
+    Completed(u32),
+}
+
 struct Reply {
     ctx: Arc<HostCtx>,
     ticket: Ticket,
-    user: usize,
-    done: FetchDone,
+    to: To,
     carries_on: bool,
 }
 
@@ -533,7 +542,7 @@ impl Reply {
     }
 
     fn give_now(self, answer: Result<Answer, String>) {
-        let Reply { ctx, ticket, user, done, carries_on } = self;
+        let Reply { ctx, ticket, to, carries_on } = self;
         let mut answer = if ticket.valid(&ctx) { answer } else { Err("you switched accounts".into()) };
         if let Ok(a) = &mut answer {
             if let Some(why) = wants_you(a) {
@@ -544,15 +553,19 @@ impl Reply {
                 crate::notices::plugin(&ctx.id, &format!("{name} stopped using Discord as you"), why, "danger", false);
             }
         }
-        let error = answer.as_ref().err().cloned().unwrap_or_default();
-        let a = answer.unwrap_or_default();
-        let headers = a.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
-        let raw = RawResponse { status: a.status.into(), error: Str::new(&error), headers: Str::new(&headers), body: Bytes::new(&a.body) };
         if carries_on {
             ctx.rest.carry_on();
         }
         // Before the answer: plugins make their next request from it
         ctx.rest.busy.store(false, Ordering::Release);
+        let (user, done) = match to {
+            To::Callback { user, done } => (user, done),
+            To::Completed(tag) => return super::complete(&ctx, ticket, tag, outcome(answer)),
+        };
+        let error = answer.as_ref().err().cloned().unwrap_or_default();
+        let a = answer.unwrap_or_default();
+        let headers = a.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+        let raw = RawResponse { status: a.status.into(), error: Str::new(&error), headers: Str::new(&headers), body: Bytes::new(&a.body) };
         let alive = ctx.alive.read().unwrap_or_else(|e| e.into_inner());
         if *alive {
             crate::plugins::answered(&ctx.id, || unsafe { done(user as *mut c_void, &raw) });
@@ -563,7 +576,7 @@ impl Reply {
 /// `Host::discord`
 pub(crate) unsafe fn request(ctx: &Arc<HostCtx>, raw: &RawRequest, user: *mut c_void, done: FetchDone) -> bool {
     let request = wanted(ctx, raw.method.get(), raw.url.get(), raw.headers.get(), raw.body.get());
-    match request.and_then(|r| begin(ctx, r, user as usize, done, crate::native_ui::rest::start)) {
+    match request.and_then(|r| begin(ctx, r, To::Callback { user: user as usize, done }, crate::native_ui::rest::start)) {
         Ok(()) => true,
         Err(why) => {
             let path = raw.url.get().split('?').next().unwrap_or("");
@@ -573,10 +586,68 @@ pub(crate) unsafe fn request(ctx: &Arc<HostCtx>, raw: &RawRequest, user: *mut c_
     }
 }
 
+/// The request a message operation makes: its method, path and body
+fn message(op: &DiscordOp) -> Option<(&'static str, String, Option<Value>)> {
+    Some(match op {
+        DiscordOp::SendMessage { channel, content, reply_to, mention_replied_user } => {
+            let mut body = json!({ "content": content, "nonce": nonce(), "enforce_nonce": true });
+            if let Some(to) = reply_to {
+                body["message_reference"] = json!({ "channel_id": channel.to_string(), "message_id": to.to_string() });
+                if let Some(mention) = mention_replied_user {
+                    body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": mention });
+                }
+            }
+            ("POST", format!("/channels/{channel}/messages"), Some(body))
+        }
+        DiscordOp::EditMessage { channel, message, content } => ("PATCH", format!("/channels/{channel}/messages/{message}"), Some(json!({ "content": content }))),
+        DiscordOp::DeleteMessage { channel, message } => ("DELETE", format!("/channels/{channel}/messages/{message}"), None),
+        _ => return None,
+    })
+}
+
+/// A message's own number: Phoenix sends one again after a lost connection, and Discord then takes it once
+fn nonce() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) << 22;
+    let last = LAST.fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| Some(now.max(last + 1))).unwrap_or(0);
+    now.max(last + 1).to_string()
+}
+
+/// Whether the plugin's `API` list has what a message operation needs. Yes for every other operation.
+pub(super) fn lists(ctx: &HostCtx, op: &DiscordOp) -> bool {
+    message(op).is_none_or(|(method, path, _)| evi_plugin::api_allows(ctx.rest.api(), method, &path))
+}
+
+/// Sends, edits or deletes a message as `Evi::discord` would: the same list, your same yes and the
+/// same run for what can't be undone
+pub(super) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: &DiscordOp) -> Result<(), Error> {
+    perform_with(ctx, tag, op, crate::native_ui::rest::start)
+}
+
+fn perform_with(ctx: &Arc<HostCtx>, tag: u32, op: &DiscordOp, start: Start) -> Result<(), Error> {
+    let (method, path, body) = message(op).ok_or(Error::Unsupported)?;
+    let body = body.map_or_else(Vec::new, |b| b.to_string().into_bytes());
+    wanted(ctx, method, &path, "", &body).and_then(|r| begin(ctx, r, To::Completed(tag), start)).map_err(|why| {
+        log(&format!("{}: didn't ask Discord {method} {path}: {why}", ctx.id));
+        Error::Refused
+    })
+}
+
+/// What Discord answered: the message, nothing for one that's gone, or why not
+fn outcome(answer: Result<Answer, String>) -> Result<Value, Error> {
+    let answer = answer.map_err(Error::Failed)?;
+    let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+    if (200..300).contains(&answer.status) {
+        return Ok(body);
+    }
+    let why = body["message"].as_str().unwrap_or("no reason given");
+    Err(Error::Failed(format!("HTTP {}: {why}", answer.status)))
+}
+
 type Start = fn(Request, Done) -> Result<(), Done>;
 const NOT_NOW: &str = "Phoenix can't make it now";
 
-fn begin(ctx: &Arc<HostCtx>, request: Request, user: usize, done: FetchDone, start: Start) -> Result<(), &'static str> {
+fn begin(ctx: &Arc<HostCtx>, request: Request, to: To, start: Start) -> Result<(), &'static str> {
     if ctx.rest.stopped.load(Ordering::Acquire) {
         return Err("Discord wants you, not a plugin, so its requests were stopped");
     }
@@ -590,7 +661,7 @@ fn begin(ctx: &Arc<HostCtx>, request: Request, user: usize, done: FetchDone, sta
     }
     // Only what needs the run keeps it going, or one press would last as long as a plugin polls
     let carries_on = open(request.method, &request.path).is_some_and(|r| lasting(request.method, r, &request.path));
-    let reply = Reply { ctx: ctx.clone(), ticket, user, done, carries_on };
+    let reply = Reply { ctx: ctx.clone(), ticket, to, carries_on };
     let begun = match allowed {
         Some(_) => {
             if carries_on {
@@ -810,6 +881,52 @@ mod tests {
     }
 
     #[test]
+    fn a_message_operation_is_a_request_on_the_same_terms() {
+        let nz = |n| std::num::NonZeroU64::new(n).unwrap();
+        let body = |op: &DiscordOp| {
+            let (method, path, body) = message(op).unwrap();
+            (method, path, body.unwrap_or_default())
+        };
+        let send = |reply_to, mention_replied_user| DiscordOp::SendMessage { channel: nz(5), content: "a \"b\"".into(), reply_to, mention_replied_user };
+        let (method, path, sent) = body(&send(None, None));
+        assert_eq!((method, path.as_str(), &sent["content"], &sent["enforce_nonce"]), ("POST", "/channels/5/messages", &json!("a \"b\""), &json!(true)));
+        assert!(sent["message_reference"].is_null() && sent["allowed_mentions"].is_null());
+        let other = body(&send(None, None)).2;
+        assert!(sent["nonce"].as_str().is_some_and(|n| (1..=25).contains(&n.len())) && sent["nonce"] != other["nonce"], "each message its own");
+        let reply = body(&send(Some(nz(6)), None)).2;
+        assert_eq!((&reply["message_reference"]["message_id"], &reply["allowed_mentions"]), (&json!("6"), &Value::Null), "as Discord does it");
+        assert_eq!(body(&send(Some(nz(6)), Some(false))).2["allowed_mentions"], json!({ "parse": ["users", "roles", "everyone"], "replied_user": false }));
+        let old = DiscordOp::EditMessage { channel: nz(5), message: nz(6), content: "x".into() };
+        assert_eq!(body(&old), ("PATCH", "/channels/5/messages/6".into(), json!({ "content": "x" })));
+        let delete = DiscordOp::DeleteMessage { channel: nz(5), message: nz(6) };
+        assert_eq!(body(&delete), ("DELETE", "/channels/5/messages/6".into(), Value::Null));
+        assert!(message(&DiscordOp::RefreshQuests).is_none());
+
+        fn never(_: Request, _: Done) -> Result<(), Done> {
+            panic!("a request nobody allowed")
+        }
+        let silent = may("GET /channels/*/messages");
+        assert!(!lists(&silent, &send(None, None)) && lists(&silent, &DiscordOp::RefreshQuests));
+        assert_eq!(perform_with(&silent, 1, &send(None, None), never), Err(Error::Refused));
+        // An old message only changes, and any only goes, in a run you started
+        let all = may("POST /channels/*/messages,PATCH /channels/*/messages/*,DELETE /channels/*/messages/*");
+        for op in [&old, &delete] {
+            assert!(lists(&all, op));
+            assert_eq!(perform_with(&all, 1, op, never), Err(Error::Refused));
+        }
+    }
+
+    #[test]
+    fn a_message_operations_outcome() {
+        let answer = |status, body: &str| outcome(Ok(Answer { status, headers: Vec::new(), body: body.as_bytes().to_vec() }));
+        assert_eq!(answer(200, r#"{"id":"7"}"#), Ok(json!({ "id": "7" })));
+        assert_eq!(answer(204, ""), Ok(Value::Null));
+        assert_eq!(answer(403, r#"{"message":"Missing Permissions","code":50013}"#), Err(Error::Failed("HTTP 403: Missing Permissions".into())));
+        assert_eq!(answer(502, "<html>"), Err(Error::Failed("HTTP 502: no reason given".into())));
+        assert_eq!(outcome(Err("you switched accounts".into())), Err(Error::Failed("you switched accounts".into())));
+    }
+
+    #[test]
     fn a_message_changes_once_and_only_its_text() {
         let body = br#"{"mobile_network_type":"unknown","content":"lunch at \"noon\"","nonce":"rest-1","tts":false,"flags":0}"#;
         let new = sent(body, |text| {
@@ -939,7 +1056,7 @@ mod tests {
         let ctx = may("GET /channels/*/messages");
         let (tx, rx) = mpsc::channel::<(u32, String, String)>();
         let user = &tx as *const _ as usize;
-        let ask = || begin(&ctx, wanted(&ctx, "GET", "/channels/5/messages", "", b"").unwrap(), user, heard, hold);
+        let ask = || begin(&ctx, wanted(&ctx, "GET", "/channels/5/messages", "", b"").unwrap(), To::Callback { user, done: heard }, hold);
         let wait = Duration::from_secs(20);
 
         // The first one waits for your yes, and nothing leaves meanwhile

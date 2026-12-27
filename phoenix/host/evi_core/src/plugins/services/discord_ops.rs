@@ -8,6 +8,8 @@
 //! `SetStatus` (`native_ui::client_ops`) and custom statuses (`native_ui::custom_status`) work in the
 //! background too, one at a time each: a schedule may set yours while you're away. They need your yes,
 //! once for each plugin; `RestoreCustomStatus` only gives back what was yours.
+//!
+//! Sending, editing and deleting messages are requests as `Evi::discord` makes them (`rest`).
 use super::{consent::Consent, *};
 use crate::native_ui::{client_ops, custom_status, quests::QuestOpError};
 use evi_plugin::extensions::discord::{DiscordOp, Status};
@@ -132,8 +134,13 @@ pub(crate) fn supports(op: &DiscordOp) -> bool {
         | DiscordOp::QuestHeartbeat { .. } => crate::native_ui::quests::available() || cfg!(test),
         DiscordOp::SetStatus { .. } => client_ops::can_status() || cfg!(test),
         DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => crate::native_ui::rest::available() || cfg!(test),
+        op if about_a_message(op) => crate::native_ui::rest::available() || cfg!(test),
         _ => false,
     }
+}
+
+fn about_a_message(op: &DiscordOp) -> bool {
+    matches!(op, DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. })
 }
 
 /// Whether it takes your yes to `STATUS`
@@ -143,6 +150,9 @@ fn changes_status(op: &DiscordOp) -> bool {
 
 /// A plugin checked for this operation, so its settings let you answer before it asks
 pub(super) fn probed(ctx: &HostCtx, op: &DiscordOp) {
+    if about_a_message(op) {
+        rest::REQUESTS.may_ask(ctx);
+    }
     if changes_status(op) {
         STATUS.may_ask(ctx);
     }
@@ -223,6 +233,9 @@ pub(crate) fn perform(ctx: &Arc<HostCtx>, tag: u32, op: DiscordOp) -> Result<(),
         return Err(Error::Unsupported);
     }
     op.validate().map_err(Error::Invalid)?;
+    if about_a_message(&op) {
+        return rest::perform(ctx, tag, &op);
+    }
     if !matches!(
         op,
         DiscordOp::MarkRead { .. }
@@ -414,13 +427,8 @@ mod tests {
             text: Some("hi".into()),
             ..Default::default()
         })));
-        assert!(!supports(&DiscordOp::SendMessage {
-            channel: nz(10),
-            content: "hi".into(),
-            reply_to: None,
-            mention_replied_user: None,
-        }));
-        assert!(!supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(supports(&DiscordOp::DeleteMessage { channel: nz(10), message: nz(20) }));
+        assert!(!supports(&DiscordOp::PinMessage { channel: nz(10), message: nz(20) }));
     }
 
     #[test]

@@ -373,6 +373,8 @@ pub(crate) fn exchange(ctx: &Arc<HostCtx>, request: &str) -> String {
                 Answer::Error(Error::Unsupported)
             } else if let Err(e) = action.validate() {
                 Answer::Error(e)
+            } else if matches!(&action, Action::DiscordOp(op) if !rest::lists(ctx, op)) {
+                Answer::Error(Error::Refused)
             } else {
                 if let Action::DiscordOp(op) = &action {
                     discord_ops::probed(ctx, op);

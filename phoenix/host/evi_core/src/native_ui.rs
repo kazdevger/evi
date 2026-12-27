@@ -644,7 +644,7 @@ pub(crate) fn needed_by(call: &Call) -> Option<&'static str> {
     if let Call::ProbeAction(Action::DiscordOp(op)) = call {
         return match op {
             DiscordOp::SetStatus { .. } => Some("native_status_ops"),
-            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus => Some("native_requests"),
+            DiscordOp::SetCustomStatus(_) | DiscordOp::ClearCustomStatus | DiscordOp::RestoreCustomStatus | DiscordOp::SendMessage { .. } | DiscordOp::EditMessage { .. } | DiscordOp::DeleteMessage { .. } => Some("native_requests"),
             _ => None,
         };
     }

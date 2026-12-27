@@ -62,6 +62,9 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DiscordOp {
+    /// This one, [`DiscordOp::EditMessage`] and [`DiscordOp::DeleteMessage`] are requests as
+    /// `Evi::discord` makes them, on the same terms: the plugin's `API` has to list the route. The
+    /// outcome is Discord's JSON of the message, `null` for a deleted one.
     SendMessage {
         channel: NonZeroU64,
         content: String,
