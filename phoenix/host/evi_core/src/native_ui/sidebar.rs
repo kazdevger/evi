@@ -1,5 +1,6 @@
 //! Private Channels (ui/sidebar/dms.rs:744,798,944,951): permute presentation sites only.
 use super::*;
+use crate::phx::{DM_LIST_APPEND_KEYS, DM_LIST_VISIBLE_IDS};
 use evi_plugin::extensions::ui::DmList;
 use std::{
     cell::RefCell,
@@ -7,8 +8,6 @@ use std::{
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
-const IDS: usize = 0x08a2_5fab;
-const KEYS: usize = 0x0159_522b;
 const MAX_DMS: usize = 65_536;
 
 pub(crate) fn available() -> bool {
@@ -16,9 +15,9 @@ pub(crate) fn available() -> bool {
 }
 
 pub(super) fn group() -> Group {
-    let mut sites = vec![Site::new(0x015c_16ef, KEYS, sync_keys as *const ())];
+    let mut sites = vec![Site::new(0x015c_16ef, DM_LIST_APPEND_KEYS.was, dm_list_append_keys_hook as *const ())];
     for site in [0x015c_171b, 0x015c_267a, 0x015c_2763, 0x015c_26f5, 0x015c_2a38, 0x08a2_91a9] {
-        sites.push(Site::new(site, IDS, visible_ids as *const ()));
+        sites.push(Site::new(site, DM_LIST_VISIBLE_IDS.was, dm_list_visible_ids_entry as *const ()));
     }
     Group {
         name: "native_dm_list",
@@ -120,8 +119,8 @@ pub(crate) fn label(channel: u64) -> Option<String> {
     }).ok().flatten()
 }
 
-unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64) {
-    let append: unsafe extern "C" fn(*mut u8, *const u64, *const u64) = std::mem::transmute(at(KEYS));
+unsafe extern "C" fn dm_list_append_keys_hook(keys: *mut u8, first: *const u64, end: *const u64) {
+    let append = DM_LIST_APPEND_KEYS.get();
     let order = std::panic::catch_unwind(|| {
         if !READY.load(Ordering::Acquire) {
             return None;
@@ -155,16 +154,16 @@ unsafe extern "C" fn sync_keys(keys: *mut u8, first: *const u64, end: *const u64
     });
 }
 
-/// `IDS` in the Phoenix that's running, for `visible_ids`
-static IDS_AT: AtomicUsize = AtomicUsize::new(0);
+/// `DM_LIST_VISIBLE_IDS` in the Phoenix that's running, for its stub
+static VISIBLE_IDS_AT: AtomicUsize = AtomicUsize::new(0);
 
-/// Before any call goes to `visible_ids`
+/// Before any call goes to the stub
 pub(super) fn ready_ids() {
-    IDS_AT.store(at(IDS), Ordering::Release);
+    VISIBLE_IDS_AT.store(at(DM_LIST_VISIBLE_IDS.was), Ordering::Release);
 }
 
 #[unsafe(naked)]
-unsafe extern "C" fn visible_ids() {
+unsafe extern "C" fn dm_list_visible_ids_entry() {
     std::arch::naked_asm!(
         "sub rsp, 40",
         "call [rip + {ids}]",
@@ -174,12 +173,12 @@ unsafe extern "C" fn visible_ids() {
         "mov rdx, [rsp + 32]",
         "add rsp, 40",
         "ret",
-        ids = sym IDS_AT,
-        filter = sym visible,
+        ids = sym VISIBLE_IDS_AT,
+        filter = sym dm_list_visible_ids_hook,
     )
 }
 
-unsafe extern "C" fn visible(first: *const u64, n: usize, len: *mut usize) -> *const u64 {
+unsafe extern "C" fn dm_list_visible_ids_hook(first: *const u64, n: usize, len: *mut usize) -> *const u64 {
     len.write(n);
     std::panic::catch_unwind(|| {
         if !READY.load(Ordering::Acquire) || n == 0 || n > MAX_DMS || first.is_null() || !first.is_aligned() {

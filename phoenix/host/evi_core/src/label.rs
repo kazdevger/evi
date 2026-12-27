@@ -53,7 +53,6 @@ use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use iced_x86::Register;
-use retour::GenericDetour;
 
 use crate::log;
 use crate::scan::Image;
@@ -374,14 +373,11 @@ fn diag(site: char, id: u64) {
 
 /// The rich text renderer 0x8328c52: (doc, message id, context, style, 4 more on the stack) ->
 /// element. Hooked only to log where a message with notes is rendered from.
-type RenderFn = unsafe extern "win64" fn(usize, u64, usize, usize, usize, usize, usize, usize) -> usize;
-static RENDER_HOOK: std::sync::OnceLock<GenericDetour<RenderFn>> = std::sync::OnceLock::new();
-
-unsafe extern "win64" fn render_hook(doc: usize, id: u64, ctx: usize, style: usize, a: usize, b: usize, c: usize, d: usize) -> usize {
+unsafe extern "win64" fn message_render_text_hook(doc: usize, id: u64, ctx: usize, style: usize, a: usize, b: usize, c: usize, d: usize) -> usize {
     if id != 0 {
         diag('R', id);
     }
-    RENDER_HOOK.get().map_or(0, |h| h.call(doc, id, ctx, style, a, b, c, d))
+    crate::phx::MESSAGE_RENDER_TEXT.original().call(doc, id, ctx, style, a, b, c, d)
 }
 
 /// Called by patch N with the column the text just went into: the message's notes after it
@@ -604,7 +600,7 @@ unsafe fn setup(img: &Image, apply: bool) -> Result<(), String> {
     redirect(f.column, 11, code.n)?;
     // Only to log where a message with notes is rendered from: never stops the rest
     if let Some(r) = f.render {
-        if let Err(e) = crate::hook::install(&RENDER_HOOK, std::mem::transmute::<usize, RenderFn>(r), render_hook as RenderFn) {
+        if let Err(e) = crate::phx::MESSAGE_RENDER_TEXT.install(r, message_render_text_hook) {
             log(&format!("notes: the renderer's hook didn't go in: {e}"));
         }
     }

@@ -23,7 +23,6 @@ mod discord;
 mod frame;
 mod glass;
 mod gateway;
-mod gpui_abi;
 mod inject;
 mod media;
 mod menus;
@@ -34,6 +33,7 @@ mod handoff;
 mod host;
 mod label;
 mod messages;
+mod phx;
 pub mod places;
 pub mod plugins;
 mod net;
@@ -74,7 +74,6 @@ pub mod update;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
-use retour::GenericDetour;
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -165,19 +164,6 @@ mod log_tests {
     }
 }
 
-// Phoenix's internal functions use the platform calling convention for these
-// scalar/pointer signatures (args in rcx, rdx, r8, r9; return in rax).
-type LabelFn = extern "system" fn(out: *mut u8, page: u8) -> *mut u8;
-type VisibleFn = extern "system" fn(page: u8, ctx: u64) -> bool;
-type StringFromFn = extern "system" fn(out: *mut u8, ptr: *const u8, len: usize);
-/// The sidebar list builder (9 arguments). Its 7th and 8th are the settings route path.
-type SidebarFn = extern "system" fn(u64, u64, u64, u64, u64, u64, *const u8, usize, u64, u64, u64, u64) -> u64;
-
-static LABEL: OnceLock<GenericDetour<LabelFn>> = OnceLock::new();
-static VISIBLE: OnceLock<GenericDetour<VisibleFn>> = OnceLock::new();
-static SIDEBAR: OnceLock<GenericDetour<SidebarFn>> = OnceLock::new();
-static STRING_FROM: OnceLock<StringFromFn> = OnceLock::new();
-
 /// Evi's rows, in order: (borrowed page id, label). Set once by install.
 pub static ROWS: OnceLock<Vec<(u8, &'static str)>> = OnceLock::new();
 /// Settings route Phoenix last drew the sidebar for (e.g. "…/appearance").
@@ -188,7 +174,7 @@ pub static ROUTE: Mutex<String> = Mutex::new(String::new());
 const EVI_HEADING: &str = "Evi";
 const EVI_HEADING_HASH: u64 = 0x4576_6920_5068_786e;
 /// Evi's settings pages in Discord, in sidebar order. Developers shows only for evi.rest's admins
-/// (visible_hook), as Evi's Developers page does in Discord.
+/// (settings_is_visible_hook), as Evi's Developers page does in Discord.
 const EVI_ROWS: [&str; 5] = ["Plugins", "Themes", "General", "Advanced", "Developers"];
 
 fn evi_row(page: u8) -> Option<&'static str> {
@@ -246,12 +232,9 @@ fn label_trace(page: u8, ret: usize) {
 /// page (opening, or a press on a row), on its UI thread, before that frame is drawn: so Phoenix
 /// itself says which page it's switching to (trace, 2026-12-17: Developers, Plugins and Phoenix's
 /// own pages, ~120 ms after the press, as the page changed)
-type HeaderFn = extern "system" fn(out: *mut u8, page: u8) -> *mut u8;
-static HEADER: OnceLock<GenericDetour<HeaderFn>> = OnceLock::new();
-
-extern "system" fn header_hook(out: *mut u8, page: u8) -> *mut u8 {
+extern "system" fn settings_page_header_hook(out: *mut u8, page: u8) -> *mut u8 {
     page_body::shows(page);
-    let r = HEADER.get().unwrap().call(out, page);
+    let r = phx::SETTINGS_PAGE_HEADER.original().call(out, page);
     static HEADER_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if frame::probe() && evi_row(page).is_none() && HEADER_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
         let base = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.map_or(0, |h| h.0 as usize);
@@ -266,12 +249,9 @@ extern "system" fn header_hook(out: *mut u8, page: u8) -> *mut u8 {
 /// Overrides and Logging, ... Page 24 (Themes' borrowed page) has two, which pushed the rows under
 /// it down while Themes was open, so a press on General landed on Logging (2026-12-19). Borrowed
 /// pages get none: Phoenix's own answer for a page without any (page 0 goes straight to it)
-type SubnavFn = extern "system" fn(out: usize, ctx: usize, page: usize, a: usize, b: usize) -> usize;
-static SUBNAV: OnceLock<GenericDetour<SubnavFn>> = OnceLock::new();
-
-extern "system" fn subnav_hook(out: usize, ctx: usize, page: usize, a: usize, b: usize) -> usize {
+extern "system" fn settings_sub_rows_hook(out: usize, ctx: usize, page: usize, a: usize, b: usize) -> usize {
     let page = if evi_row(page as u8).is_some() { page & !0xff } else { page };
-    SUBNAV.get().unwrap().call(out, ctx, page, a, b)
+    phx::SETTINGS_SUB_ROWS.original().call(out, ctx, page, a, b)
 }
 
 /// The sub-rows builder: the function naming Developer Options' sub-rows
@@ -357,32 +337,32 @@ pub unsafe fn find_header(img: &Image, label_fn: usize) -> Result<usize, String>
 
 /// Phoenix's label(out, page), with the caller's return address added as a third argument
 #[unsafe(naked)]
-extern "system" fn label_entry(_out: *mut u8, _page: u8) -> *mut u8 {
-    core::arch::naked_asm!("mov r8, [rsp]", "jmp {hook}", hook = sym label_hook)
+extern "system" fn settings_page_name_entry(_out: *mut u8, _page: u8) -> *mut u8 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {hook}", hook = sym settings_page_name_hook)
 }
 
-extern "system" fn label_hook(out: *mut u8, page: u8, ret: usize) -> *mut u8 {
+extern "system" fn settings_page_name_hook(out: *mut u8, page: u8, ret: usize) -> *mut u8 {
     // (dev only: it runs for every row label Phoenix draws)
     if frame::probe() {
         label_trace(page, ret);
     }
-    if let (Some(text), Some(f)) = (evi_row(page), STRING_FROM.get()) {
+    if let (Some(text), Some(f)) = (evi_row(page), phx::PHX_STRING_FROM.get()) {
         f(out, text.as_ptr(), text.len());
         return out;
     }
-    LABEL.get().unwrap().call(out, page)
+    phx::SETTINGS_PAGE_NAME.original().call(out, page)
 }
 
-extern "system" fn visible_hook(page: u8, ctx: u64) -> bool {
+extern "system" fn settings_is_visible_hook(page: u8, ctx: u64) -> bool {
     if let Some(row) = evi_row(page) {
         // Developers: only for an Evi linked to one of evi.rest's admins (GET /v1/link, cached; the
         // first look starts it, so the row shows from the next time settings draws its sidebar)
         return row != "Developers" || crate::tabs::developer::is_admin();
     }
-    VISIBLE.get().unwrap().call(page, ctx)
+    phx::SETTINGS_IS_VISIBLE.original().call(page, ctx)
 }
 
-extern "system" fn sidebar_hook(
+extern "system" fn settings_sidebar_hook(
     a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, path: *const u8, len: usize, i: u64, j: u64, k: u64, l: u64,
 ) -> u64 {
     if !path.is_null() && len < 4096 {
@@ -394,7 +374,7 @@ extern "system" fn sidebar_hook(
             *r = s;
         }
     }
-    SIDEBAR.get().unwrap().call(a, b, c, d, e, f, path, len, i, j, k, l)
+    phx::SETTINGS_SIDEBAR.original().call(a, b, c, d, e, f, path, len, i, j, k, l)
 }
 
 /// One entry of Phoenix's static settings section table (0x40 bytes).
@@ -731,13 +711,13 @@ unsafe fn install() -> Result<(), String> {
 
     // Hooks first, so the rows never appear without their names.
     let _ = ROWS.set(f.borrowed.iter().copied().zip(EVI_ROWS).collect());
-    let _ = STRING_FROM.set(std::mem::transmute::<usize, StringFromFn>(f.string_from));
-    hook::install(&LABEL, std::mem::transmute::<usize, LabelFn>(f.label_fn), label_entry as LabelFn).map_err(|e| format!("label: {e}"))?;
-    hook::install(&VISIBLE, std::mem::transmute::<usize, VisibleFn>(f.visible_fn), visible_hook as VisibleFn).map_err(|e| format!("is_visible: {e}"))?;
-    hook::install(&SIDEBAR, std::mem::transmute::<usize, SidebarFn>(f.sidebar_fn), sidebar_hook as SidebarFn).map_err(|e| format!("sidebar: {e}"))?;
+    phx::PHX_STRING_FROM.found(f.string_from);
+    phx::SETTINGS_PAGE_NAME.install(f.label_fn, settings_page_name_entry).map_err(|e| format!("label: {e}"))?;
+    phx::SETTINGS_IS_VISIBLE.install(f.visible_fn, settings_is_visible_hook).map_err(|e| format!("is_visible: {e}"))?;
+    phx::SETTINGS_SIDEBAR.install(f.sidebar_fn, settings_sidebar_hook).map_err(|e| format!("sidebar: {e}"))?;
     // Phoenix says which settings page it shows (pages.rs follows it at once)
     match find_header(&img, f.label_fn).and_then(|h| {
-        hook::install(&HEADER, std::mem::transmute::<usize, HeaderFn>(h), header_hook as HeaderFn)?;
+        phx::SETTINGS_PAGE_HEADER.install(h, settings_page_header_hook)?;
         Ok(h)
     }) {
         Ok(h) => {
@@ -751,7 +731,7 @@ unsafe fn install() -> Result<(), String> {
         Err(e) => log(&format!("settings: Phoenix won't say which page it shows: {e}")),
     }
     match find_subnav(&img).and_then(|h| {
-        hook::install(&SUBNAV, std::mem::transmute::<usize, SubnavFn>(h), subnav_hook as SubnavFn)?;
+        phx::SETTINGS_SUB_ROWS.install(h, settings_sub_rows_hook)?;
         Ok(h)
     }) {
         Ok(h) => log(&format!("settings: Evi's rows have no sub-rows (sub-rows at {:#x})", h - img.base)),

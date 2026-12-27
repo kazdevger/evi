@@ -1,5 +1,6 @@
 //! Ephemeral display labels observed on verified Phoenix row builders (no storage/UI scans).
 use super::*;
+use crate::phx::{RetainedDiv, ACCOUNT_STATE_OF_WINDOW, LABEL_NEW, LABEL_NEW_ARC, RETAINED_DIV_ARIA_LABEL};
 use crate::discord;
 use serde_json::json;
 use std::{
@@ -9,10 +10,6 @@ use std::{
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
-const DM: usize = 0x0158_df72;
-const ROW: usize = 0x03be_676b;
-const RETAINED: usize = 0x0004_3eb7;
-const FRIEND: usize = 0x0a41_b46e;
 
 pub(super) fn group() -> Group {
     Group {
@@ -26,10 +23,10 @@ pub(super) fn group() -> Group {
         },
         uses: &[],
         sites: vec![
-            Site::new(0x015b_1135, DM, dm as *const ()),
-            Site::new(0x03d1_b122, ROW, channel as *const ()),
-            Site::with(0x03c2_1908, RETAINED, retained as *const (), &[Extra::Value(Arg::R8, 0x03c2_0836), Extra::Address(Arg::R9, 0x03c2_18b2)]),
-            Site::with(0x02a7_ab8e, FRIEND, friend as *const (), &[Extra::Address(Arg::R8, 0x02a7_ab18)]),
+            Site::new(0x015b_1135, LABEL_NEW.was, label_new_dm_hook as *const ()),
+            Site::new(0x03d1_b122, LABEL_NEW_ARC.was, label_new_arc_channel_hook as *const ()),
+            Site::with(0x03c2_1908, RETAINED_DIV_ARIA_LABEL.was, retained_div_aria_label_channel_hook as *const (), &[Extra::Value(Arg::R8, 0x03c2_0836), Extra::Address(Arg::R9, 0x03c2_18b2)]),
+            Site::with(0x02a7_ab8e, ACCOUNT_STATE_OF_WINDOW.was, account_state_of_window_friend_hook as *const (), &[Extra::Address(Arg::R8, 0x02a7_ab18)]),
         ],
         hook: None,
         data: &[
@@ -245,7 +242,7 @@ unsafe fn arc(kind: Kind, id: u64, rc: *const u8, len: usize) {
     }
 }
 unsafe fn small(kind: Kind, id: u64, s: *const u8) {
-    if let Some(bytes) = crate::gpui_abi::passed_smol_bytes(s, MAX_NAME) {
+    if let Some(bytes) = crate::phx::abi::passed_smol_bytes(s, MAX_NAME) {
         if !bytes.is_empty() {
             if let Ok(name) = std::str::from_utf8(bytes) {
                 record(kind, id, name);
@@ -265,8 +262,7 @@ unsafe fn keyed(key: *const u8, literal: usize) -> Option<u64> {
     Some(key.add(8).cast::<u64>().read_unaligned())
 }
 
-unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u8 {
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> *mut u8 = std::mem::transmute(at(DM));
+unsafe extern "C" fn label_new_dm_hook(out: *mut u8, key: *const u8, name: *const u8) -> *mut u8 {
     if READY.load(Ordering::Acquire) {
         let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1427_2df6) {
@@ -274,11 +270,10 @@ unsafe extern "C" fn dm(out: *mut u8, key: *const u8, name: *const u8) -> *mut u
             }
         }));
     }
-    original(out, key, name)
+    LABEL_NEW.get()(out, key, name)
 }
 
-unsafe extern "C" fn channel(out: *mut u8, key: *const u8, rc: *const u8, len: usize) -> *mut u8 {
-    let original: unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize) -> *mut u8 = std::mem::transmute(at(ROW));
+unsafe extern "C" fn label_new_arc_channel_hook(out: *mut u8, key: *const u8, rc: *const u8, len: usize) -> *mut u8 {
     if READY.load(Ordering::Acquire) {
         let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             if let Some(id) = keyed(key, 0x1463_8300) {
@@ -286,27 +281,24 @@ unsafe extern "C" fn channel(out: *mut u8, key: *const u8, rc: *const u8, len: u
             }
         }));
     }
-    original(out, key, rc, len)
+    LABEL_NEW_ARC.get()(out, key, rc, len)
 }
 
-type Builder = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-
-unsafe extern "C" fn retained(row: *mut u8, text: *const u8, id: u64, name: *const u8) -> *mut u8 {
-    let original: Builder = std::mem::transmute(at(RETAINED));
+unsafe extern "C" fn retained_div_aria_label_channel_hook(row: RetainedDiv, text: *const u8, id: u64, name: *const u8) -> RetainedDiv {
     if READY.load(Ordering::Acquire) {
         let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| small(Kind::Channel, id, name)));
     }
-    original(row, text)
+    RETAINED_DIV_ARIA_LABEL.get()(row, text)
 }
 
-unsafe extern "C" fn friend(row: *mut u8, app: *const u8, info: *const u8) -> *mut u8 {
-    let original: Builder = std::mem::transmute(at(FRIEND));
+/// `info`: the name and id of the friend whose row Phoenix is building as it asks
+unsafe extern "C" fn account_state_of_window_friend_hook(window: *mut u8, app: *const u8, info: *const u8) -> *mut u8 {
     if READY.load(Ordering::Acquire) {
         let _ = crate::cost::ui(crate::cost::Group::Views, || std::panic::catch_unwind(|| {
             arc(Kind::User, info.add(16).cast::<u64>().read_unaligned(), info.cast::<*const u8>().read_unaligned(), info.add(8).cast::<usize>().read_unaligned());
         }));
     }
-    original(row, app)
+    ACCOUNT_STATE_OF_WINDOW.get()(window, app)
 }
 
 pub(super) unsafe fn guild(id: u64, info: *const u8) {

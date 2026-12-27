@@ -23,12 +23,11 @@
 //! that copies 0xa0 bytes and tags them 3 (Quad).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-
-use retour::GenericDetour;
+use std::sync::Mutex;
 
 use crate::cover::Kind;
 use crate::log;
+use crate::phx::{DEBUG_OVERLAY_PAINT, SCENE_FINISH, SCENE_INSERT_QUAD};
 use crate::scan::Image;
 
 // GPUI's Quad (repr(C), 0xa0 bytes), as the overlay builds it
@@ -59,13 +58,6 @@ const MOVES_AFTER_QUADS: usize = 0x138;
 type Move = [f32; 4];
 const STILL: Move = [1.0, 0.0, 0.0, 0.0];
 
-type OverlayFn = unsafe extern "C" fn(*mut u8, *mut u8, f32, f32, f32);
-type InsertFn = unsafe extern "C" fn(*mut u8, *const u8);
-type FinishFn = unsafe extern "C" fn(*mut u8) -> usize;
-
-static OVERLAY: OnceLock<GenericDetour<OverlayFn>> = OnceLock::new();
-static FINISH: OnceLock<GenericDetour<FinishFn>> = OnceLock::new();
-static INSERT: AtomicUsize = AtomicUsize::new(0);
 /// Where the scene keeps its quads (Vec: cap, ptr, len), plus 1, once learned
 static QUADS_AT: AtomicUsize = AtomicUsize::new(0);
 static OFF: AtomicBool = AtomicBool::new(false);
@@ -97,7 +89,7 @@ pub fn on() -> bool {
 
 /// Evi hears of each frame once it's complete, before it's sorted
 pub fn hooked() -> bool {
-    OVERLAY.get().is_some()
+    DEBUG_OVERLAY_PAINT.is_set()
 }
 
 /// It didn't go in, or has gone off since
@@ -290,10 +282,12 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
 
 unsafe fn hook(img: &Image) -> Result<(), String> {
     let [draw, overlay, finish, quad] = find(img)?;
-    INSERT.store(if quad == draw { 0 } else { quad }, Ordering::Relaxed);
-    crate::hook::install(&OVERLAY, std::mem::transmute::<usize, OverlayFn>(overlay), overlay_hook as OverlayFn)?;
+    if quad != draw {
+        SCENE_INSERT_QUAD.found(quad);
+    }
+    DEBUG_OVERLAY_PAINT.install(overlay, debug_overlay_paint_hook)?;
     if probe() {
-        let _ = crate::hook::install(&FINISH, std::mem::transmute::<usize, FinishFn>(finish), finish_hook as FinishFn);
+        let _ = SCENE_FINISH.install(finish, scene_finish_hook);
     }
     ON.store(true, Ordering::Relaxed);
     log(&format!(
@@ -495,7 +489,7 @@ static STATS: Mutex<Stats> = Mutex::new(Stats { last: None, frames: 0, markers: 
 /// The scene the overlay saw last (for the probe's check that finish sorts the same one next)
 static LAST_SCENE: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
+unsafe extern "C" fn scene_finish_hook(scene: *mut u8) -> usize {
     let last = LAST_SCENE.swap(0, Ordering::Relaxed);
     if last != 0 {
         if let Ok(mut s) = STATS.try_lock() {
@@ -506,11 +500,11 @@ unsafe extern "C" fn finish_hook(scene: *mut u8) -> usize {
             }
         }
     }
-    FINISH.get().unwrap().call(scene)
+    SCENE_FINISH.original().call(scene)
 }
 
-unsafe extern "C" fn overlay_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32, scale: f32) {
-    OVERLAY.get().unwrap().call(this, scene, w, h, scale);
+unsafe extern "C" fn debug_overlay_paint_hook(this: *mut u8, scene: *mut u8, w: f32, h: f32, scale: f32) {
+    DEBUG_OVERLAY_PAINT.original().call(this, scene, w, h, scale);
     crate::cost::frame_done();
     if !scene.is_null() {
         crate::cost::ui(crate::cost::Group::Frame, || {
@@ -777,12 +771,9 @@ fn quad(bounds: [f32; 4], mask: [f32; 4], colour: [f32; 4], radius: f32) -> [u8;
 
 /// Puts a quad in the scene; with `order`, that's its place (else GPUI's: over what it overlaps)
 unsafe fn insert(scene: *mut u8, q: &[u8; QUAD], order: Option<u32>) -> bool {
-    let f = INSERT.load(Ordering::Relaxed);
-    if f == 0 {
-        return false;
-    }
+    let Some(insert_quad) = SCENE_INSERT_QUAD.get() else { return false };
     let before = quads(scene).map_or(0, |v| v.1);
-    std::mem::transmute::<usize, InsertFn>(f)(scene, q.as_ptr());
+    insert_quad(scene, q.as_ptr());
     let Some((ptr, len)) = quads(scene) else { return false };
     if len != before + 1 {
         return false;

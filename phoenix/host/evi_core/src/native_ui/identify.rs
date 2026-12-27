@@ -6,7 +6,7 @@
 //! `,"d":` and queues it as a WebSocket Text frame. Discovered dynamically through `scans.rs` so
 //! it survives Phoenix updates without hardcoded RVAs.
 use super::*;
-use retour::GenericDetour;
+use crate::phx::{OutboundFrame, PhxMemory, GATEWAY_SERIALIZE_IDENTIFY, PHX_MEMORY_DEALLOC};
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -15,23 +15,6 @@ use std::{
     ptr,
 };
 
-/// Return slot of `serialize_identify_frame(out, op, payload) -> out`:
-/// Rust `Vec<u8>` (`cap`, `ptr`, `len`) plus the 1-byte opcode class (`2` for `IDENTIFY`, `0xff` on error).
-#[repr(C)]
-struct OutboundFrame {
-    cap: usize,
-    ptr: *mut u8,
-    len: usize,
-    op_class: u8,
-    _pad: [u8; 7],
-}
-
-type SerializeIdentifyFn =
-    unsafe extern "C" fn(*mut OutboundFrame, u8, *const c_void) -> *mut OutboundFrame;
-type DeallocFn = unsafe extern "C" fn(*mut u8, usize, usize);
-
-static HOOK: OnceLock<GenericDetour<SerializeIdentifyFn>> = OnceLock::new();
-static DEALLOC: OnceLock<DeallocFn> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn available() -> bool {
@@ -133,10 +116,9 @@ pub(crate) fn find(img: &Image) -> Result<(usize, Option<usize>), String> {
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let (func_addr, dealloc_addr) = find(img)?;
     if let Some(d) = dealloc_addr {
-        let _ = DEALLOC.set(std::mem::transmute::<usize, DeallocFn>(d));
+        PHX_MEMORY_DEALLOC.found(d);
     }
-    let target = std::mem::transmute::<usize, SerializeIdentifyFn>(func_addr);
-    crate::hook::install(&HOOK, target, serialize_identify_hook as SerializeIdentifyFn).map_err(|e| format!("identify {e}"))?;
+    GATEWAY_SERIALIZE_IDENTIFY.install(func_addr, gateway_serialize_identify_hook).map_err(|e| format!("identify {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }
@@ -368,10 +350,10 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
     if !super::menu::available() {
         return;
     }
-    let Some(&dealloc) = DEALLOC.get() else {
+    let Some(dealloc) = PHX_MEMORY_DEALLOC.get() else {
         return;
     };
-    let new_ptr = super::menu::allocate_aligned(rewritten.len(), 1);
+    let new_ptr = PhxMemory::alloc(rewritten.len(), 1);
     if new_ptr.is_null() {
         return;
     }
@@ -388,12 +370,12 @@ unsafe fn apply_rewrite(frame: &mut OutboundFrame) {
     ));
 }
 
-unsafe extern "C" fn serialize_identify_hook(
+unsafe extern "C" fn gateway_serialize_identify_hook(
     out: *mut OutboundFrame,
     op: u8,
     payload: *const c_void,
 ) -> *mut OutboundFrame {
-    let res = HOOK.get().unwrap().call(out, op, payload);
+    let res = GATEWAY_SERIALIZE_IDENTIFY.original().call(out, op, payload);
     if op == 2 && !res.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| apply_rewrite(&mut *res)));
     }
@@ -490,6 +472,5 @@ mod tests {
         assert!(rewrite_identify_json(non_object_props, Some("Discord iOS"), None, None).is_none());
 
         assert!(rewrite_identify_json(b"not-json", Some("Discord iOS"), None, None).is_none());
-        assert_eq!(std::mem::size_of::<OutboundFrame>(), 32);
     }
 }

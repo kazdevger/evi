@@ -17,21 +17,16 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use retour::GenericDetour;
 use serde_json::{json, Value};
 
 use crate::cost;
-use crate::gpui_abi::PhxString;
 use crate::log;
+use crate::phx::{ClientRef, PhxString, CHANNEL_OPEN, DRAFTS_STORE};
 use crate::scan::Image;
 
 pub(crate) const OPENED: &str = "CHANNEL_SELECT";
 pub(crate) const TYPED: &str = "DRAFT_CHANGE";
 
-type OpenFn = unsafe extern "C" fn(*const *const u8, u64, u8, u8, u64, u64) -> u64;
-type StoreFn = unsafe extern "C" fn(*const *const u8, *const u8, usize, *const PhxString);
-static OPEN: OnceLock<GenericDetour<OpenFn>> = OnceLock::new();
-static STORE: OnceLock<GenericDetour<StoreFn>> = OnceLock::new();
 static QUEUE: OnceLock<Sender<Done>> = OnceLock::new();
 
 /// Phoenix caps a draft at 4500 UTF-16 units; its JSON escapes at most six bytes for each
@@ -44,16 +39,16 @@ struct Done {
     draft: Option<String>,
 }
 
-unsafe extern "C" fn open_hook(client: *const *const u8, channel: u64, a: u8, b: u8, jump: u64, to: u64) -> u64 {
+unsafe extern "C" fn channel_open_hook(client: ClientRef, channel: u64, a: u8, b: u8, jump: u64, to: u64) -> u64 {
     let _ = cost::ui(cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
         if channel != 0 && crate::plugins::wanted(OPENED) {
             pass_on(whose(client), channel, None);
         }
     })));
-    OPEN.get().unwrap().call(client, channel, a, b, jump, to)
+    CHANNEL_OPEN.original().call(client, channel, a, b, jump, to)
 }
 
-unsafe extern "C" fn store_hook(client: *const *const u8, key: *const u8, len: usize, record: *const PhxString) {
+unsafe extern "C" fn drafts_store_hook(client: ClientRef, key: *const u8, len: usize, record: *const PhxString) {
     let _ = cost::ui(cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
         if key.is_null() || record.is_null() || !(3..=22).contains(&len) || !crate::plugins::wanted(TYPED) {
             return;
@@ -65,7 +60,7 @@ unsafe extern "C" fn store_hook(client: *const *const u8, key: *const u8, len: u
             pass_on(whose(client), channel, Some(stored.to_string()));
         }
     })));
-    STORE.get().unwrap().call(client, key, len, record)
+    DRAFTS_STORE.original().call(client, key, len, record)
 }
 
 /// The channel of a message box's key, `<channel>:0`
@@ -282,13 +277,13 @@ pub(crate) fn find_store(img: &Image) -> Result<usize, String> {
 pub(crate) unsafe fn install_open(img: &Image) -> Result<(), String> {
     let f = find_open(img)?;
     start();
-    crate::hook::install(&OPEN, std::mem::transmute::<usize, OpenFn>(f), open_hook as OpenFn)
+    CHANNEL_OPEN.install(f, channel_open_hook)
 }
 
 pub(crate) unsafe fn install_store(img: &Image) -> Result<(), String> {
     let f = find_store(img)?;
     start();
-    crate::hook::install(&STORE, std::mem::transmute::<usize, StoreFn>(f), store_hook as StoreFn)
+    DRAFTS_STORE.install(f, drafts_store_hook)
 }
 
 #[cfg(test)]

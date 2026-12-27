@@ -16,14 +16,14 @@
 //! and length (in 160-byte quads) are a vector in the scene.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use retour::GenericDetour;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId};
 
 use crate::log;
+use crate::phx::SCENE_BATCHES;
 use crate::scan::Image;
 
 const QUAD: usize = 160;
@@ -37,8 +37,6 @@ const TINT_A: f32 = 0x14 as f32 / 255.0;
 /// The bar, in logical pixels
 const WIDTH: f32 = 2.0;
 
-type BatchesFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-static HOOK: OnceLock<GenericDetour<BatchesFn>> = OnceLock::new();
 /// Where the quads slice (start, end) is in the iterator `Scene::batches` returns, plus 1
 static SLICE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Gave up on this Phoenix (its quads weren't found)
@@ -98,7 +96,7 @@ fn search(img: &Image) -> Vec<usize> {
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, BatchesFn>(f), batches as BatchesFn)?;
+    SCENE_BATCHES.install(f, scene_batches_hook)?;
     log(&format!("pages: deleted messages get their red bar in GPUI's Scene::batches at {:#x}", f - img.base));
     Ok(())
 }
@@ -185,8 +183,8 @@ fn scale(w: f32, h: f32) -> f32 {
     s
 }
 
-unsafe extern "C" fn batches(out: *mut u8, scene: *const u8) -> *mut u8 {
-    let r = HOOK.get().unwrap().call(out, scene);
+unsafe extern "C" fn scene_batches_hook(out: *mut u8, scene: *const u8) -> *mut u8 {
+    let r = SCENE_BATCHES.original().call(out, scene);
     if OFF.load(Ordering::Relaxed) {
         return r;
     }

@@ -1,17 +1,15 @@
 //! Icons with a row's own round buttons (`Slot::Actions`).
 use super::{
     all_marks,
-    lists::{fill, px, Arena, Div, CORNER_RADII},
+    lists::push_picture,
     tips, RowIcon,
 };
 use crate::{
-    gpui_abi::rgb_to_hsla,
-    native_ui::{at, offset, Arg, Extra, Group, Layout, Site},
+    native_ui::{offset, Arg, Extra, Group, Layout, Site},
+    phx::{self, abi::rgb_to_hsla, App, Div},
 };
 use evi_plugin::{Place, Slot};
 use std::{
-    ffi::c_void,
-    mem::{transmute, MaybeUninit},
     panic::catch_unwind,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -23,9 +21,6 @@ pub(super) fn ready() -> bool {
 }
 
 const BUTTONS_SITE: usize = 0x02a8_7517;
-const CHILDREN: usize = 0x0b1e_5170;
-const ZOOM: usize = 0x143f_fa10;
-const THREAD_F32: usize = 0x0d3a_bb80;
 const SIDE: f32 = 36.0;
 const PICTURE: f32 = 20.0;
 
@@ -37,7 +32,6 @@ const ACTIVE: usize = 0x02a7_dc3c;
 const BACKGROUND: usize = 0x68;
 const BACKGROUND_ACTIVE: usize = 0x6c;
 
-const GROUP_HOVER: usize = 0x0379_b221;
 const ROW: &[u8] = b"friend-row";
 
 pub(crate) fn group() -> Group {
@@ -52,8 +46,8 @@ pub(crate) fn group() -> Group {
             ],
             ..Default::default()
         },
-        uses: &[ZOOM, THREAD_F32, GROUP_HOVER],
-        sites: vec![Site::with(BUTTONS_SITE, CHILDREN, friend as *const (), &[Extra::Address(Arg::R9, USER)])],
+        uses: &[phx::APP_ZOOM.was, phx::APP_ZOOM_GET.was, phx::DIV_GROUP_HOVER_BACKGROUND.was],
+        sites: vec![Site::with(BUTTONS_SITE, phx::DIV_CHILDREN.was, div_children_friend_buttons_hook as *const (), &[Extra::Address(Arg::R9, USER)])],
         hook: None,
         data: &[
             (0x1440_d56a, b"FRIENDS_ROW_ACTION_BUTTON_ACCESSIBILITY_LABEL_SEND_MESSAGE"),
@@ -83,12 +77,12 @@ pub(crate) fn group() -> Group {
             (BUTTONS_SITE + 5, &[0x90, 0x31, 0xc0]),
             (0x0b1e_9e6b, &[0x66, 0x0f, 0x7e, 0xf1, 0x48, 0xc1, 0xe1, 0x20, 0x48, 0x89, 0x88, 0xb8, 1, 0, 0, 0x48, 0x89, 0x88, 0xc0, 1, 0, 0]),
             // (out, Div, Vec): what's in the Vec goes after what the Div has
-            (CHILDREN, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x58]),
-            (CHILDREN + 0x16, &[0x49, 0x8b, 0, 0x49, 0x8b, 0x48, 8, 0x4d, 0x8b, 0x40, 0x10]),
-            (CHILDREN + 0x38, &[0x48, 0x89, 0x55, 0xf8, 0x48, 0x8d, 0x4a, 0x40]),
+            (phx::DIV_CHILDREN.was, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x58]),
+            (phx::DIV_CHILDREN.was + 0x16, &[0x49, 0x8b, 0, 0x49, 0x8b, 0x48, 8, 0x4d, 0x8b, 0x40, 0x10]),
+            (phx::DIV_CHILDREN.was + 0x38, &[0x48, 0x89, 0x55, 0xf8, 0x48, 0x8d, 0x4a, 0x40]),
             // (&LocalKey<f32>) -> f32
-            (THREAD_F32, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 1, 0x31, 0xc9]),
-            (THREAD_F32 + 0x14, &[0xf3, 0x0f, 0x10, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]),
+            (phx::APP_ZOOM_GET.was, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 1, 0x31, 0xc9]),
+            (phx::APP_ZOOM_GET.was + 0x14, &[0xf3, 0x0f, 0x10, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]),
             // The theme's colours: its kind, then where they are
             (THEME, &[0x48, 0x89, 0x8d, 0x48, 0x36, 0, 0, 0x48, 0x89, 0x95, 0x50, 0x36, 0, 0]),
             (0x02a8_729a, &[
@@ -125,12 +119,12 @@ pub(crate) fn group() -> Group {
             (0x02a8_14ac, &[0x41, 0xb9, 0x0a, 0, 0, 0, 0xe8, 0x71, 0xc9, 5, 0]),
             (0x02ad_de8f, &[0x44, 0x8b, 0x40, 0x6c]),
             // group_hover(out, Div, name, its length, RGBA): copies the name, boxes a style with that background
-            (GROUP_HOVER, &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x58, 5, 0, 0, 0x48, 0x8d, 0xac, 0x24, 0x80, 0, 0, 0]),
-            (GROUP_HOVER + 0x1e, &[0x48, 0x89, 0x95, 0xc0, 4, 0, 0, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x8d, 0xa0, 4, 0, 0, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xc8, 0xe8, 8, 0xa4, 0x54, 0xa]),
-            (GROUP_HOVER + 0x45, &[0x44, 0x8b, 0x85, 0x20, 5, 0, 0]),
-            (GROUP_HOVER + 0x57, &[0xe8, 0xa3, 0x0a, 3, 8]),
-            (GROUP_HOVER + 0xb5, &[0x48, 0x8b, 0x8d, 0xc0, 4, 0, 0, 0xe8, 0x9e, 0xf4, 0x84, 9, 0x90, 0x48, 5, 8, 4, 0, 0]),
-            (GROUP_HOVER + 0xf4, &[0x41, 0xb8, 0x88, 0, 0, 0, 0x48, 0x89, 0xf1, 0x48, 0x8b, 0x95, 0xc0, 4, 0, 0]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was, &[0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x58, 5, 0, 0, 0x48, 0x8d, 0xac, 0x24, 0x80, 0, 0, 0]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was + 0x1e, &[0x48, 0x89, 0x95, 0xc0, 4, 0, 0, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x8d, 0xa0, 4, 0, 0, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xc8, 0xe8, 8, 0xa4, 0x54, 0xa]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was + 0x45, &[0x44, 0x8b, 0x85, 0x20, 5, 0, 0]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was + 0x57, &[0xe8, 0xa3, 0x0a, 3, 8]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was + 0xb5, &[0x48, 0x8b, 0x8d, 0xc0, 4, 0, 0, 0xe8, 0x9e, 0xf4, 0x84, 9, 0x90, 0x48, 5, 8, 4, 0, 0]),
+            (phx::DIV_GROUP_HOVER_BACKGROUND.was + 0xf4, &[0x41, 0xb8, 0x88, 0, 0, 0, 0x48, 0x89, 0xf1, 0x48, 0x8b, 0x95, 0xc0, 4, 0, 0]),
             (0x0b7c_bd62, &[0x48, 0xc7, 0x85, 0xf8, 0, 0, 0, 0, 0, 0, 0]),
             // GPUI: a new Div has none (0xff); a drawn one with the mouse on its group takes the boxed style
             (0x0cff_afd6, &[0xc6, 0x86, 8, 4, 0, 0, 0xff]),
@@ -140,53 +134,36 @@ pub(crate) fn group() -> Group {
     }
 }
 
-unsafe extern "C" fn friend(out: *mut Div, container: *mut Div, buttons: *mut c_void, user: *const u64) -> *mut Div {
+unsafe extern "C" fn div_children_friend_buttons_hook(out: *mut Div, container: *mut Div, buttons: *mut u8, user: *const u64) -> *mut Div {
     if ready() {
         let _ = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
             let frame = Frame { user };
             for icon in all_marks(*user, Place::FriendsList).iter().filter(|i| i.slot == Slot::Actions) {
-                button(&Arena::get(), container, icon, &frame);
+                button(&mut *container, icon, &frame);
             }
         }));
     }
-    let children: unsafe extern "C" fn(*mut Div, *mut Div, *mut c_void) -> *mut Div = transmute(at(CHILDREN));
-    children(out, container, buttons)
-}
-
-unsafe fn zoom() -> f32 {
-    let thread_f32: unsafe extern "C" fn(usize) -> f32 = transmute(at(THREAD_F32));
-    thread_f32(at(ZOOM))
+    phx::DIV_CHILDREN.get()(out, container, buttons)
 }
 
 /// How large the picture is, as in Phoenix's own buttons. Only on Phoenix's own thread, once `ready`
 pub(super) unsafe fn picture() -> f32 {
-    PICTURE * zoom()
+    PICTURE * App::zoom()
 }
 
 /// frame.rs makes what has a tag invisible, so the circle that's seen is around the cell that has it
-unsafe fn button(arena: &Arena, container: *mut Div, icon: &RowIcon, frame: &Frame) {
-    let side = SIDE * zoom();
-    let (mut circle, mut cell) = (arena.cell(side, side), arena.cell(side, side));
-    let s = arena.style_mut(&mut circle);
-    px(s, 0x1f8, side);
-    for corner in 0..4 {
-        px(s, CORNER_RADII + 8 * corner, side / 2.0);
-    }
-    fill(s, rgb_to_hsla(frame.colour(frame.resting()).to_be_bytes()));
-    let group_hover: unsafe extern "C" fn(*mut Div, *mut Div, *const u8, usize, u32) -> *mut Div = transmute(at(GROUP_HOVER));
-    let mut hovering = MaybeUninit::<Div>::uninit();
-    group_hover(hovering.as_mut_ptr(), &mut circle, ROW.as_ptr(), ROW.len(), frame.colour(BACKGROUND_ACTIVE));
-    let s = arena.style_mut(&mut cell);
-    *s.add(0x277) = 1;
-    *s.add(0x279) = 4;
-    *s.add(0x27c) = 4;
+unsafe fn button(container: &mut Div, icon: &RowIcon, frame: &Frame) {
+    let side = SIDE * App::zoom();
+    let (mut circle, mut cell) = (Div::sized(side, side), Div::sized(side, side));
+    circle.style_mut().min_width(side).corner_radius(side / 2.0).background(rgb_to_hsla(frame.colour(frame.resting()).to_be_bytes()));
+    let mut circle = circle.group_hover_background(ROW, frame.colour(BACKGROUND_ACTIVE));
+    let style = cell.style_mut().flex().items_center().justify_center();
     if icon.tag != 0 {
-        fill(s, tips::background(icon.tag));
+        style.background(tips::background(icon.tag));
     }
-    arena.image_box((&mut cell as *mut Div).cast(), &icon.url, picture(), 0.0);
-    let circle = hovering.assume_init_mut();
-    arena.child((circle as *mut Div).cast(), &mut cell);
-    arena.child(container.cast(), circle);
+    push_picture(&mut cell, &icon.url, picture(), 0.0);
+    circle.push_div(cell);
+    container.push_div(circle);
 }
 
 /// Around the user's id in the frame of the function that builds the row

@@ -19,14 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::log;
+use crate::phx::RENDERER_DRAW;
 use crate::scan::Image;
 
 /// `cmp byte [rbp+x], 0; je +3; xorps r, r; shufps r, r, 0`: the clear colour, from the third argument
 const CLEAR_COLOUR: &str = "80 bd ?? ?? ?? ?? 00 74 03 0f 57 ?? 0f c6 ?? 00";
 
-/// Read by `draw_entry`: 1 while something of Evi's is under the frames
+/// Read by `renderer_draw_entry`: 1 while something of Evi's is under the frames
 static CLEAR: AtomicU8 = AtomicU8::new(0);
-static DRAW: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static INSTALLING: Mutex<()> = Mutex::new(());
@@ -46,7 +46,7 @@ pub fn find(img: &Image) -> Result<usize, String> {
 }
 
 #[unsafe(naked)]
-unsafe extern "C" fn draw_entry() {
+unsafe extern "C" fn renderer_draw_entry() {
     core::arch::naked_asm!(
         "test r8b, r8b",
         "jne 2f",
@@ -56,7 +56,7 @@ unsafe extern "C" fn draw_entry() {
         "2:",
         "jmp qword ptr [rip + {draw}]",
         clear = sym CLEAR,
-        draw = sym DRAW,
+        draw = sym RENDERER_DRAW,
     )
 }
 
@@ -67,7 +67,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
         return Ok(());
     }
     let r = find(img).and_then(|f| {
-        crate::hook::install_raw(DRAW.as_ptr(), f, draw_entry as *const () as usize)?;
+        crate::hook::install_raw(RENDERER_DRAW.as_ptr(), f, renderer_draw_entry as *const () as usize)?;
         log(&format!("wallpaper: Phoenix's frames can be see-through (drawn at {:#x})", f - img.base));
         Ok(())
     });
@@ -351,8 +351,8 @@ mod tests {
 
     #[test]
     fn opaque_frames_start_see_through_only_over_a_wallpaper() {
-        DRAW.store(drawn as *const () as usize, Ordering::SeqCst);
-        let draw: extern "C" fn(usize, usize, u32) -> usize = unsafe { std::mem::transmute(draw_entry as *const ()) };
+        RENDERER_DRAW.store(drawn as *const () as usize, Ordering::SeqCst);
+        let draw: extern "C" fn(usize, usize, u32) -> usize = unsafe { std::mem::transmute(renderer_draw_entry as *const ()) };
         // (GPUI passes a byte: the rest of the register is anything)
         assert_eq!([draw(1, 2, 0x7700), draw(1, 2, 0x7702)], [0, 2]);
         clear(true);

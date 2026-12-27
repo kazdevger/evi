@@ -1,22 +1,21 @@
 //! Native Phoenix 2.0.101989 Quest REST execution & live in-memory `Quests` store reader.
 //!
 //! Pure `.text` verification group (0 patched sites) gated on `native_quests` + `native_history_ops`:
-//! - `refresh_quests()`: sync `&Client` force-refresh (`0x10bdcf22`, `GET /quests/@me`)
-//! - `enroll_quest(...)`: native `POST /quests/{id}/enroll` (`0x0d666f1a`) via `Client::spawn` (`0x0c2925e0`)
-//! - `claim_quest_reward(...)`: native `POST /quests/{id}/claim-reward` (`0x0d667f1a`) via `Client::spawn`
-//! - `heartbeat_quest(...)`: native `POST /quests/{id}/heartbeat` (`0x0d667bb9`) via `Client::spawn`
-//! - `video_progress_quest(...)`: native `POST /quests/{id}/video-progress` (`0x0d669059`) via `Client::spawn`
+//! - `refresh_quests()`: sync `&Client` force-refresh (`GET /quests/@me`)
+//! - `enroll_quest(...)`: native `POST /quests/{id}/enroll` via `Client::spawn`
+//! - `claim_quest_reward(...)`: native `POST /quests/{id}/claim-reward` via `Client::spawn`
+//! - `heartbeat_quest(...)`: native `POST /quests/{id}/heartbeat` via `Client::spawn`
+//! - `video_progress_quest(...)`: native `POST /quests/{id}/video-progress` via `Client::spawn`
 //! - `read_live_quests()`: non-blocking `CacheLock::try_read` snapshot of the cache's `Quests`
 //!
 //! All HTTP routes run on Phoenix's own `HttpClient` (inside `ClientInner`) and Tokio runtime, so
 //! zero credentials or tokens are ever read or exposed. Our spawned future wrapper sets vtable
 //! `size = 0` so Tokio's `Box::drop` skips Phoenix's allocator and only invokes our `drop_in_place`
-//! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `0x4a90`).
+//! (which frees the wrapper via Rust's allocator and drops Phoenix's inner `BoxFuture` via `PHX_FUTURE_DROP`).
 use super::*;
-use crate::gpui_abi::PhxString;
+use crate::phx::{self, AdDecisionData, Client, HeartbeatBody, PhxBoxFuture, PhxString, Quests};
 use evi_plugin::extensions::stores::{QuestRewardSummary, QuestSummary, QuestTaskSummary};
 use std::{
-    mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::mpsc::{self, SyncSender},
     time::Duration,
@@ -48,23 +47,8 @@ pub(super) unsafe fn ready(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-// Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
-const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
-const QUEST_HEARTBEAT_FN: usize = 0x10c0_3630;
-const VIDEO_PROGRESS_FN: usize = 0x112f_26b9;
-const QUESTS_GET_FN: usize = 0x10fd_09e0;
-
-pub(super) const CLIENT_SPAWN_FN: usize = 0x0c29_25e0;
-pub(super) const BOX_FUTURE_DROP_FN: usize = 0x0000_4a90;
-const ENROLL_ROUTE_FN: usize = 0x0d66_6f1a;
-const CLAIM_REWARD_ROUTE_FN: usize = 0x0d66_7f1a;
-const HEARTBEAT_ROUTE_FN: usize = 0x0d66_7bb9;
-/// The only call to it. Its own code changed too much in 2.0.102203 to be sure of it any other way.
-const HEARTBEAT_ROUTE_CALL: usize = 0x10bc_752b;
-const VIDEO_PROGRESS_ROUTE_FN: usize = 0x0d66_9059;
-const HEARTBEAT_SER_FN: usize = 0x0d55_4728;
-const AD_DECISION_SER_FN: usize = 0x0d54_61ad;
-const HTTP_ERR_MATCH_FN: usize = 0x0f00_b0f0;
+/// The only call to `Quests::heartbeat_route`. Its own code changed too much in 2.0.102203 to be sure of it any other way.
+const QUESTS_HEARTBEAT_ROUTE_CALL: usize = 0x10bc_752b;
 
 // Verified `Quests` + `Quest` (`0x428` bytes) offsets.
 const QUESTS_VEC_PTR_OFF: usize = 0x18;
@@ -103,11 +87,6 @@ const REWARD_NAME_WITH_ARTICLE_OFF: usize = 0x58;
 const REWARD_KIND_OFF: usize = 0x10a;
 const REWARD_KIND_ORBS: u8 = 3;
 
-const TASKS_GET_FN: usize = 0x0d9d_694d;
-const PROGRESS_GET_FN: usize = 0x0d9d_68da;
-const QUEST_MSG_FN: usize = 0x0d9c_f1cf;
-const QUEST_PROGRESS_FN: usize = 0x0d9d_00c1;
-
 const MAX_QUEST_TASKS: usize = 16;
 const MAX_QUEST_REWARDS: usize = 16;
 
@@ -121,145 +100,6 @@ const VIDEO_STUB_CLIENT_IDX: usize = 31; // 31 * 8 = 0xf8
 const VIDEO_STUB_QUEST_ID_IDX: usize = 32; // 32 * 8 = 0x100
 const VIDEO_STUB_GUARD_IDX: usize = 33; // 33 * 8 = 0x108
 
-// `#[repr(C)]` `Option<String>` niche layout verified in Phoenix 2.0.101989 (`cap == usize::MAX` => `None`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PhxOptString {
-    cap: usize,
-    ptr: *const u8,
-    len: usize,
-}
-
-impl PhxOptString {
-    const fn none() -> Self {
-        Self { cap: usize::MAX, ptr: std::ptr::null(), len: 0 }
-    }
-
-    fn from_opt(s: Option<&str>) -> Self {
-        match s {
-            Some(v) => Self { cap: v.len(), ptr: v.as_ptr(), len: v.len() },
-            None => Self::none(),
-        }
-    }
-}
-
-// Verified 96-byte (`0x60`) `HeartbeatBody` (`0x0d55_4728`).
-#[repr(C)]
-struct HeartbeatBody {
-    application_id_tag: u64, // 0 = None, 1 = Some
-    application_id: u64,
-    stream_key: PhxOptString,
-    executable_path: PhxOptString,
-    executable_fingerprint: PhxOptString,
-    terminal: u8,
-    _pad: [u8; 7],
-}
-
-// Verified empty `AdDecisionData` (`0x0d54_61ad`): 7 optional `PhxOptString`/Option slots at
-// `+0x00, +0x18, +0x30, +0x48, +0x60, +0x78, +0x90` set to `usize::MAX`, `is_targeted` (`+0xd8`) = 0.
-#[repr(C, align(8))]
-struct AdDecisionData([u64; 32]);
-
-impl AdDecisionData {
-    const fn empty() -> Self {
-        let mut raw = [0u64; 32];
-        raw[0] = u64::MAX; // +0x00 ad_id
-        raw[3] = u64::MAX; // +0x18 adset_id
-        raw[6] = u64::MAX; // +0x30 ad_set_id
-        raw[9] = u64::MAX; // +0x48 campaign_id
-        raw[12] = u64::MAX; // +0x60 creative_id
-        raw[15] = u64::MAX; // +0x78 decision_id
-        raw[18] = u64::MAX; // +0x90 creative_type
-        Self(raw)
-    }
-}
-
-// Verified `core::panic::Location` layout passed as `arg6` to `Client::spawn` (`0x0c29_25e0`).
-#[repr(C)]
-pub(super) struct PhxLocation {
-    file_ptr: *const u8,
-    file_len: usize,
-    line: u32,
-    col: u32,
-}
-unsafe impl Sync for PhxLocation {}
-
-const EVI_LOC_FILE: &[u8] = b"evi/quests.rs";
-pub(super) static EVI_LOCATION: PhxLocation = PhxLocation {
-    file_ptr: EVI_LOC_FILE.as_ptr(),
-    file_len: EVI_LOC_FILE.len(),
-    line: 1,
-    col: 1,
-};
-
-#[repr(C)]
-struct PhxRouteVtable {
-    drop_in_place: Option<unsafe extern "C" fn(*mut u8)>,
-    size: usize,
-    align: usize,
-    poll: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8),
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PhxBoxFuture {
-    ptr: *mut u8,
-    vtable: *const PhxRouteVtable,
-}
-unsafe impl Send for PhxBoxFuture {}
-
-/// As many arguments as a route takes (claim)
-const ROUTE_ARGS: usize = 11;
-
-/// Calls one of Phoenix's routes with `args`, a word each (a number that isn't whole by its bits).
-/// Phoenix returns the future's two words in rax and rdx. Declared `extern "C"`, a function returning
-/// both would get a place for them as its first argument and every other argument one further on.
-unsafe fn call_route<const N: usize>(route: usize, args: [u64; N]) -> PhxBoxFuture {
-    let mut all = [0u64; ROUTE_ARGS];
-    all[..N].copy_from_slice(&args);
-    let mut future = PhxBoxFuture { ptr: std::ptr::null_mut(), vtable: std::ptr::null() };
-    route_entry(route, &all, &mut future);
-    future
-}
-
-/// The first four arguments go in rcx, rdx, r8 (and xmm2, where a route takes a number that isn't
-/// whole) and r9, the others on the stack after the 32 bytes that are the function's own.
-#[unsafe(naked)]
-unsafe extern "C" fn route_entry(_route: usize, _args: *const [u64; ROUTE_ARGS], _future: *mut PhxBoxFuture) {
-    std::arch::naked_asm!(
-        ".seh_proc {me}",
-        "push rbx",
-        ".seh_pushreg rbx",
-        "sub rsp, 96",
-        ".seh_stackalloc 96",
-        ".seh_endprologue",
-        "mov rbx, r8",
-        "mov rax, rcx",
-        "mov r10, rdx",
-        "movups xmm0, [r10 + 32]",
-        "movups [rsp + 32], xmm0",
-        "movups xmm0, [r10 + 48]",
-        "movups [rsp + 48], xmm0",
-        "movups xmm0, [r10 + 64]",
-        "movups [rsp + 64], xmm0",
-        "mov rcx, [r10 + 80]",
-        "mov [rsp + 80], rcx",
-        "mov rcx, [r10]",
-        "mov rdx, [r10 + 8]",
-        "mov r8, [r10 + 16]",
-        "movsd xmm2, [r10 + 16]",
-        "mov r9, [r10 + 24]",
-        "call rax",
-        "mov [rbx], rax",
-        "mov [rbx + 8], rdx",
-        "add rsp, 96",
-        "pop rbx",
-        "ret",
-        ".seh_endproc",
-        me = sym route_entry,
-    )
-}
-
 #[repr(C)]
 struct TaskFutVtable {
     drop_in_place: Option<unsafe extern "C" fn(*mut u8)>,
@@ -270,9 +110,9 @@ struct TaskFutVtable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoutePollLayout {
-    /// `enroll` (`0xd666f1a`) & `heartbeat` (`0xd667bb9`): `-1` Pending, `0|1` Ok, `2` Err @ `+0x08`.
+    /// `enroll` & `heartbeat`: `-1` Pending, `0|1` Ok, `2` Err @ `+0x08`.
     EnrollOrHeartbeat,
-    /// `claim_reward` (`0xd667f1a`) & `video_progress` (`0xd669059`): `-2` Pending, `-1` Ok, else Err @ `+0x00`.
+    /// `claim_reward` & `video_progress`: `-2` Pending, `-1` Ok, else Err @ `+0x00`.
     ClaimOrVideo,
 }
 
@@ -320,11 +160,9 @@ struct QuestOpFuture {
 
 impl Drop for QuestOpFuture {
     fn drop(&mut self) {
-        if let Some(mut inner) = self.inner.take() {
+        if let Some(inner) = self.inner.take() {
             unsafe {
-                let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                    transmute(at(BOX_FUTURE_DROP_FN));
-                drop_fn(&mut inner);
+                inner.drop();
             }
         }
         if let Some(tx) = self.tx.take() {
@@ -411,10 +249,8 @@ unsafe extern "C" fn quest_op_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
                 }
             }
         };
-        if let Some(mut done) = fut.inner.take() {
-            let drop_fn: unsafe extern "C" fn(*mut PhxBoxFuture) =
-                transmute(at(BOX_FUTURE_DROP_FN));
-            drop_fn(&mut done);
+        if let Some(done) = fut.inner.take() {
+            done.drop();
         }
         if let Some(tx) = fut.tx.take() {
             let _ = tx.try_send(outcome);
@@ -424,7 +260,7 @@ unsafe extern "C" fn quest_op_poll(ptr: *mut u8, cx: *mut u8) -> u8 {
     res.unwrap_or(0u8)
 }
 
-// `size: 0` guarantees Tokio's `Box::drop` skips Phoenix's `__rust_dealloc` (`0x6990220`) and
+// `size: 0` guarantees Tokio's `Box::drop` skips Phoenix's `__rust_dealloc` and
 // delegates all deallocation exclusively to `quest_op_drop_in_place` (Rust's allocator).
 static QUEST_OP_VTABLE: TaskFutVtable = TaskFutVtable {
     drop_in_place: Some(quest_op_drop_in_place),
@@ -432,15 +268,6 @@ static QUEST_OP_VTABLE: TaskFutVtable = TaskFutVtable {
     align: std::mem::align_of::<QuestOpFuture>(),
     poll: quest_op_poll,
 };
-
-type ClientSpawnFn = unsafe extern "C" fn(
-    *const *const u8,
-    u64,
-    *mut u8,
-    *const TaskFutVtable,
-    u64,
-    *const PhxLocation,
-) -> *mut u8;
 
 fn spawn_route(
     layout: RoutePollLayout,
@@ -468,8 +295,7 @@ fn spawn_route(
             tx: Some(tx),
         });
         let raw = Box::into_raw(wrapper) as *mut u8;
-        let spawn: ClientSpawnFn = transmute(at(CLIENT_SPAWN_FN));
-        let _task = spawn(client, 0, raw, &QUEST_OP_VTABLE, 0, &EVI_LOCATION);
+        let _task = Client::spawn(client, raw, &QUEST_OP_VTABLE);
         true
     })
     .unwrap_or(false);
@@ -495,8 +321,8 @@ pub(super) fn group() -> Group {
     Group {
         name: "native_quests",
         active: &READY,
-        layout: Layout { moves: &[&[0x0c84_5b92], &[0x0c84_5bb1], &[0x0c84_5bbe]], leads: &[(HEARTBEAT_ROUTE_CALL, HEARTBEAT_ROUTE_FN)], ..Default::default() },
-        uses: &[REFRESH_QUESTS_FN, QUEST_HEARTBEAT_FN, VIDEO_PROGRESS_FN, CLIENT_SPAWN_FN, BOX_FUTURE_DROP_FN, ENROLL_ROUTE_FN, CLAIM_REWARD_ROUTE_FN, HEARTBEAT_ROUTE_FN, VIDEO_PROGRESS_ROUTE_FN],
+        layout: Layout { moves: &[&[0x0c84_5b92], &[0x0c84_5bb1], &[0x0c84_5bbe]], leads: &[(QUESTS_HEARTBEAT_ROUTE_CALL, phx::QUESTS_HEARTBEAT_ROUTE.was)], ..Default::default() },
+        uses: &[phx::QUESTS_REFRESH.was, phx::QUESTS_HEARTBEAT.was, phx::QUESTS_REPORT_VIDEO.was, phx::CLIENT_SPAWN.was, phx::PHX_FUTURE_DROP.was, phx::QUESTS_ENROLL_ROUTE.was, phx::QUESTS_CLAIM_ROUTE.was, phx::QUESTS_HEARTBEAT_ROUTE.was, phx::QUESTS_VIDEO_ROUTE.was],
         sites: vec![],
         hook: Some(ready),
         data: &[],
@@ -506,7 +332,7 @@ pub(super) fn group() -> Group {
             (0x0c84_5bb1, &[0x4c, 0x8b, 0xb9, 0x80, 0x38, 0x00, 0x00, 0x49, 0x83, 0xff, 0x02, 0x74, 0x07, 0x4c, 0x8b, 0xb1, 0xa8, 0x38, 0x00, 0x00]),
             // `ops_quests` force-refresh (`extern "C" fn(&Client)`)
             (
-                REFRESH_QUESTS_FN,
+                phx::QUESTS_REFRESH.was,
                 &[
                     0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x15, 0xb6,
                     0xc7, 0x9d, 0x0f, 0xe8, 0xd1, 0x50, 0xfa, 0xff, 0x48, 0x89, 0xc7,
@@ -514,7 +340,7 @@ pub(super) fn group() -> Group {
             ),
             // `ops_quests::quests::heartbeat` sync wrapper (`extern "C" fn(&Client, quest_id: u64)`)
             (
-                QUEST_HEARTBEAT_FN,
+                phx::QUESTS_HEARTBEAT.was,
                 &[
                     0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0x48, 0x8d, 0x6c,
                     0x24, 0x60, 0x48, 0xc7, 0x45, 0xf8, 0xfe, 0xff, 0xff, 0xff, 0x48,
@@ -522,7 +348,7 @@ pub(super) fn group() -> Group {
             ),
             // `ops_quests::quests::video` progress spawner (`extern "C" fn(*const VideoStub, ts_sec: f64)`)
             (
-                VIDEO_PROGRESS_FN,
+                phx::QUESTS_REPORT_VIDEO.was,
                 &[
                     0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00, 0x48, 0x83, 0xb9, 0x08, 0x01, 0x00,
                     0x00, 0x00, 0x75, 0x51, 0x48, 0x8b, 0x81, 0xf8, 0x00, 0x00, 0x00,
@@ -530,47 +356,47 @@ pub(super) fn group() -> Group {
             ),
             // `Quests::get` layout anchor (`+0x20 len`, `+0x18 ptr`, stride `0x428`, id `+0x418`)
             (
-                QUESTS_GET_FN,
+                phx::QUESTS_GET.was,
                 &[
                     0x4c, 0x8b, 0x41, 0x20, 0x4d, 0x85, 0xc0, 0x74, 0x2f, 0x48, 0x8b, 0x41, 0x18,
                     0x49, 0x69, 0xc8, 0x28, 0x04, 0x00, 0x00,
                 ],
             ),
-            // `Client::spawn` (`0x0c29_25e0`)
+            // `Client::spawn`
             (
-                CLIENT_SPAWN_FN,
+                phx::CLIENT_SPAWN.was,
                 &[
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01,
                     0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48,
                 ],
             ),
-            // `Box<dyn Future>::drop` (`0x0000_4a90`)
+            // `Box<dyn Future>::drop`
             (
-                BOX_FUTURE_DROP_FN,
+                phx::PHX_FUTURE_DROP.was,
                 &[
                     0x55, 0x56, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7,
                     0x45, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0x48, 0x8b,
                 ],
             ),
-            // `POST /quests/{id}/enroll` (`0x0d66_6f1a`)
+            // `POST /quests/{id}/enroll`
             (
-                ENROLL_ROUTE_FN,
+                phx::QUESTS_ENROLL_ROUTE.was,
                 &[
                     0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x80, 0x04, 0x00, 0x00,
                     0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85,
                 ],
             ),
-            // `POST /quests/{id}/claim-reward` (`0x0d66_7f1a`)
+            // `POST /quests/{id}/claim-reward`
             (
-                CLAIM_REWARD_ROUTE_FN,
+                phx::QUESTS_CLAIM_ROUTE.was,
                 &[
                     0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x80, 0x04, 0x00, 0x00,
                     0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85,
                 ],
             ),
-            // `POST /quests/{id}/heartbeat` (`0x0d66_7bb9`)
+            // `POST /quests/{id}/heartbeat`
             (
-                HEARTBEAT_ROUTE_FN,
+                phx::QUESTS_HEARTBEAT_ROUTE.was,
                 &[
                     0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x03, 0x00, 0x00, 0x48, 0x8d,
                     0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x03,
@@ -578,33 +404,33 @@ pub(super) fn group() -> Group {
             ),
             // Its caller: `add rcx, [rax]` (the client's `HttpClient`), `mov r8, rbx` (the body), the call
             (0x10bc_7525, &[0x48, 0x03, 0x08, 0x49, 0x89, 0xd8, 0xe8, 0x89, 0x06, 0xaa, 0xfc]),
-            // `POST /quests/{id}/video-progress` (`0x0d66_9059`)
+            // `POST /quests/{id}/video-progress`
             (
-                VIDEO_PROGRESS_ROUTE_FN,
+                phx::QUESTS_VIDEO_ROUTE.was,
                 &[
                     0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x04, 0x00, 0x00, 0x48, 0x8d,
                     0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x20, 0x04,
                 ],
             ),
-            // `HeartbeatBody` serde serializer layout anchor (`0x0d55_4728`)
+            // `HeartbeatBody` serde serializer layout anchor
             (
-                HEARTBEAT_SER_FN,
+                phx::QUESTS_SERIALIZE_HEARTBEAT.was,
                 &[
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
                     0x81, 0xec, 0xf8, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80,
                 ],
             ),
-            // `AdDecisionData` serde serializer layout anchor (`0x0d54_61ad`)
+            // `AdDecisionData` serde serializer layout anchor
             (
-                AD_DECISION_SER_FN,
+                phx::QUESTS_SERIALIZE_AD_DECISION.was,
                 &[
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
                     0x81, 0xec, 0x18, 0x01, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80,
                 ],
             ),
-            // `HttpError` matcher layout anchor (`0x0f00_b0f0`)
+            // `HttpError` matcher layout anchor
             (
-                HTTP_ERR_MATCH_FN,
+                phx::HTTP_MATCH_ERROR.was,
                 &[
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x58, 0x0f, 0x29, 0x74, 0x24,
                     0x40, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x3a, 0x48, 0x89, 0xf9, 0x48,
@@ -612,7 +438,7 @@ pub(super) fn group() -> Group {
             ),
             // `TaskConfig::get` (`+0x10 len`, `+0x08 ptr`, stride `0x290`)
             (
-                TASKS_GET_FN,
+                phx::QUEST_TASK.was,
                 &[
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x41, 0x10,
                     0x48, 0x85, 0xc0, 0x74, 0x3a, 0x4c, 0x89,
@@ -620,7 +446,7 @@ pub(super) fn group() -> Group {
             ),
             // `Progress::get` (`+0x10 len`, `+0x08 ptr`, stride `0x98`)
             (
-                PROGRESS_GET_FN,
+                phx::QUEST_TASK_PROGRESS.was,
                 &[
                     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x41, 0x10,
                     0x48, 0x85, 0xc0, 0x74, 0x3a, 0x4c, 0x89,
@@ -628,7 +454,7 @@ pub(super) fn group() -> Group {
             ),
             // `Quest` messages/rewards resolver (`+0xf8/+0x110/+0x2b0/+0x10a`)
             (
-                QUEST_MSG_FN,
+                phx::QUEST_MESSAGES.was,
                 &[
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
                     0x81, 0xec, 0xe8, 0x00, 0x00, 0x00, 0x48,
@@ -636,7 +462,7 @@ pub(super) fn group() -> Group {
             ),
             // `Quest` progress calculation (`+0xa0 stream_progress`, `+0x278 tasks`, `+0x288 target f64`)
             (
-                QUEST_PROGRESS_FN,
+                phx::QUEST_PROGRESS.was,
                 &[
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
                     0x81, 0xec, 0x88, 0x01, 0x00, 0x00, 0x48,
@@ -652,8 +478,7 @@ pub(crate) fn refresh_quests() -> bool {
         return false;
     }
     super::history_ops::with_pinned_client(|client| unsafe {
-        let refresh: unsafe extern "C" fn(*const *const u8) = transmute(at(REFRESH_QUESTS_FN));
-        refresh(client);
+        Quests::refresh(client);
         true
     })
     .unwrap_or(false)
@@ -667,8 +492,7 @@ pub(crate) fn enroll_quest(quest_id: u64, location: Option<u16>) -> Result<(), Q
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
     let res = spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
-        // (http, quest id, location twice, ad, two texts that aren't there)
-        call_route(at(ENROLL_ROUTE_FN), [http as u64, quest_id, loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
+        Quests::enroll_route(http, quest_id, loc, &ad)
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -689,8 +513,7 @@ pub(crate) fn claim_quest_reward(
     let loc = location.unwrap_or(DEFAULT_QUEST_LOCATION);
     let ad = AdDecisionData::empty();
     let res = spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
-        // (http, quest id, platform twice, location twice, ad, two texts that aren't there)
-        call_route(at(CLAIM_REWARD_ROUTE_FN), [http as u64, quest_id, plat.into(), plat.into(), loc.into(), loc.into(), &raw const ad as u64, 0, 0, 0, 0])
+        Quests::claim_route(http, quest_id, plat, loc, &ad)
     });
     if res.is_ok() {
         let _ = refresh_quests();
@@ -698,17 +521,17 @@ pub(crate) fn claim_quest_reward(
     res
 }
 
-/// Reports video playback progress via `POST /quests/{id}/video-progress` (`0x0d66_9059`).
+/// Reports video playback progress via `POST /quests/{id}/video-progress`.
 pub(crate) fn video_progress_quest(quest_id: u64, timestamp_secs: f64) -> Result<(), QuestOpError> {
     if quest_id == 0 || !timestamp_secs.is_finite() || !(0.0..=86_400.0).contains(&timestamp_secs) {
         return Err(QuestOpError::unavailable("invalid quest video progress arguments"));
     }
     spawn_route(RoutePollLayout::ClaimOrVideo, |http| unsafe {
-        call_route(at(VIDEO_PROGRESS_ROUTE_FN), [http as u64, quest_id, timestamp_secs.to_bits()])
+        Quests::video_route(http, quest_id, timestamp_secs)
     })
 }
 
-/// Sends a quest heartbeat via `POST /quests/{id}/heartbeat` (`0x0d66_7bb9`).
+/// Sends a quest heartbeat via `POST /quests/{id}/heartbeat`.
 pub(crate) fn heartbeat_quest(
     quest_id: u64,
     application_id: Option<u64>,
@@ -719,21 +542,13 @@ pub(crate) fn heartbeat_quest(
     if quest_id == 0 {
         return Err(QuestOpError::unavailable("invalid quest id"));
     }
-    let body = HeartbeatBody {
-        application_id_tag: u64::from(application_id.is_some()),
-        application_id: application_id.unwrap_or(0),
-        stream_key: PhxOptString::from_opt(stream_key),
-        executable_path: PhxOptString::from_opt(executable_path),
-        executable_fingerprint: PhxOptString::none(),
-        terminal: u8::from(terminal),
-        _pad: [0; 7],
-    };
+    let body = HeartbeatBody::new(application_id, stream_key, terminal, executable_path);
     spawn_route(RoutePollLayout::EnrollOrHeartbeat, |http| unsafe {
-        call_route(at(HEARTBEAT_ROUTE_FN), [http as u64, quest_id, &raw const body as u64])
+        Quests::heartbeat_route(http, quest_id, &body)
     })
 }
 
-/// Legacy fire-and-forget spawner (`0x112f_26b9`); kept for reference/direct callers.
+/// Legacy fire-and-forget spawner; kept for reference/direct callers.
 #[allow(dead_code)]
 pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
     if cfg!(test)
@@ -750,23 +565,20 @@ pub(crate) fn video_progress(quest_id: u64, timestamp_secs: f64) -> bool {
         stub[VIDEO_STUB_CLIENT_IDX] = arc_inner as u64;
         stub[VIDEO_STUB_QUEST_ID_IDX] = quest_id;
         stub[VIDEO_STUB_GUARD_IDX] = 0;
-        let report: unsafe extern "C" fn(*const u64, f64) = transmute(at(VIDEO_PROGRESS_FN));
-        report(stub.as_ptr(), timestamp_secs);
+        Quests::report_video(&stub, timestamp_secs);
         true
     })
     .unwrap_or(false)
 }
 
-/// Legacy fire-and-forget heartbeat wrapper (`0x10c0_3630`); kept for reference/direct callers.
+/// Legacy fire-and-forget heartbeat wrapper; kept for reference/direct callers.
 #[allow(dead_code)]
 pub(crate) fn heartbeat(quest_id: u64) -> bool {
     if cfg!(test) || !available() || quest_id == 0 {
         return false;
     }
     super::history_ops::with_pinned_client(|client| unsafe {
-        let beat: unsafe extern "C" fn(*const *const u8, u64) =
-            transmute(at(QUEST_HEARTBEAT_FN));
-        beat(client, quest_id);
+        Quests::heartbeat(client, quest_id);
         true
     })
     .unwrap_or(false)
@@ -1000,7 +812,6 @@ pub(crate) fn read_live_quests() -> Option<Vec<QuestSummary>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn every_status_error_keeps_its_status() {
@@ -1024,10 +835,6 @@ mod tests {
         assert_eq!(g.evidence.len(), 20);
 
         // Exact struct sizes & vtable invariants verified from Phoenix 2.0.101989 disassembly.
-        assert_eq!(std::mem::size_of::<HeartbeatBody>(), 0x60);
-        assert_eq!(std::mem::size_of::<PhxOptString>(), 0x18);
-        assert_eq!(std::mem::size_of::<AdDecisionData>(), 0x100);
-        assert_eq!(std::mem::size_of::<PhxBoxFuture>(), 0x10);
         assert_eq!(QUEST_OP_VTABLE.size, 0, "must stay 0 for cross-allocator safety");
         assert_eq!(VIDEO_STUB_CLIENT_IDX * std::mem::size_of::<u64>(), 0xf8);
         assert_eq!(VIDEO_STUB_QUEST_ID_IDX * std::mem::size_of::<u64>(), 0x100);
@@ -1055,56 +862,6 @@ mod tests {
         // The process running the tests isn't Phoenix
         assert!(unsafe { ready(&Image::current().unwrap()) }.is_err());
         assert!(FIELDS.get().is_none());
-    }
-
-    /// What `like_a_route` was called with: rcx, rdx, r8, r9, xmm2, then seven words from the stack
-    static SEEN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-
-    /// Takes its arguments and returns two words where Phoenix's routes do
-    #[unsafe(naked)]
-    unsafe extern "C" fn like_a_route() {
-        std::arch::naked_asm!(
-            "lea rax, [rip + {seen}]",
-            "mov [rax], rcx",
-            "mov [rax + 8], rdx",
-            "mov [rax + 16], r8",
-            "mov [rax + 24], r9",
-            "movsd [rax + 32], xmm2",
-            "movups xmm0, [rsp + 40]",
-            "movups [rax + 40], xmm0",
-            "movups xmm0, [rsp + 56]",
-            "movups [rax + 56], xmm0",
-            "movups xmm0, [rsp + 72]",
-            "movups [rax + 72], xmm0",
-            "mov rcx, [rsp + 88]",
-            "mov [rax + 88], rcx",
-            "mov eax, 0x1110",
-            "mov edx, 0x2220",
-            "ret",
-            seen = sym SEEN,
-        )
-    }
-
-    #[test]
-    fn routes_get_their_arguments_where_phoenix_reads_them() {
-        let route = like_a_route as *const () as usize;
-        let seen = || SEEN.each_ref().map(|s| s.load(Ordering::Relaxed));
-        unsafe {
-            let f = call_route(route, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-            assert_eq!((f.ptr as usize, f.vtable as usize), (0x1110, 0x2220));
-            assert_eq!(seen(), [1, 2, 3, 4, 3, 5, 6, 7, 8, 9, 10, 11]);
-
-            let f = call_route(route, [21, 22, 12.5f64.to_bits()]);
-            assert_eq!((f.ptr as usize, f.vtable as usize), (0x1110, 0x2220));
-            assert_eq!(seen(), [21, 22, 12.5f64.to_bits(), 0, 12.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]);
-
-            // Why they aren't called as `extern "C"` functions returning the future: rcx has where Rust
-            // wants it, and the client and the quest id are in the registers after theirs
-            let direct: unsafe extern "C" fn(u64, u64, u64) -> std::mem::MaybeUninit<PhxBoxFuture> = transmute(route);
-            let _ = direct(31, 32, 33);
-            assert_ne!(seen()[0], 31);
-            assert_eq!(seen()[1..4], [31, 32, 33]);
-        }
     }
 
     #[test]

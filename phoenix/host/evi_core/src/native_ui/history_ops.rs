@@ -7,8 +7,11 @@
 //! transient `Arc` strong-count bump (`strong >= 2`) only for the duration of the synchronous
 //! trigger call, and cleared immediately on `reset()` / `LOGOUT` / account switch.
 use super::*;
+use crate::phx::{
+    ClientRef, History, PhxRwLock, HISTORY_ENSURE_WINDOW, HISTORY_FETCH_MESSAGES, HISTORY_PRELOAD_CHANNEL, PHX_RW_LOCK_UNLOCK_SHARED_SLOW, QUESTS_BAR_STATE,
+    QUESTS_REFRESH, USER_PANEL_SELECT,
+};
 use std::{
-    mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Mutex,
     time::{Duration, Instant},
@@ -17,20 +20,13 @@ use std::{
 static READY: AtomicBool = AtomicBool::new(false);
 
 // Verified against Phoenix 2.0.101989 (BUILD = 0x12b9_0a00_ca39_6af2).
-const ENSURE_SITE_1: usize = 0x05f9_63e1;
+const HISTORY_ENSURE_WINDOW_SITE: usize = 0x05f9_63e1;
 /// The chat list's layout: the chat on screen
-const ENSURE_SITE_2: usize = 0x0615_4270;
+const HISTORY_ENSURE_WINDOW_CHAT_SITE: usize = 0x0615_4270;
 /// The user panel's render, taking the client of the account it shows
-const PANEL_SITE: usize = 0x08d5_602f;
-const QUEST_BAR_SITE: usize = 0x10bd_2c08;
-const REFRESH_QUESTS_SITE: usize = 0x1130_65fb;
-const ENSURE_WINDOW_FN: usize = 0x0c8d_f570;
-const QUEST_BAR_STATE_FN: usize = 0x10c0_2713;
-const REFRESH_QUESTS_FN: usize = 0x10bd_cf22;
-const PANEL_FN: usize = 0x08b9_7934;
-const PRELOAD_CHANNEL_FN: usize = 0x0c8e_2330;
-const FETCH_CHANNEL_MESSAGES_FN: usize = 0x0c8d_ee70;
-const UNLOCK_SHARED_SLOW_FN: usize = 0x13f4_cace;
+const USER_PANEL_SELECT_SITE: usize = 0x08d5_602f;
+const QUESTS_BAR_STATE_SITE: usize = 0x10bd_2c08;
+const QUESTS_REFRESH_SITE: usize = 0x1130_65fb;
 
 // `ArcInner<ClientInner>` and `CacheLock<Cache>` fields: the instructions that use them say where
 // they are (`offset`).
@@ -87,15 +83,15 @@ pub(super) fn group() -> Group {
         name: "native_history_ops",
         active: &READY,
         layout: Layout { moves: &[&[CLIENT_CACHE_LOCK], &[CACHE_SELF_TAG], &[CACHE_SELF_ID], &[CACHE_BARRIER]], ..Default::default() },
-        uses: &[PRELOAD_CHANNEL_FN, UNLOCK_SHARED_SLOW_FN],
+        uses: &[HISTORY_PRELOAD_CHANNEL.was, PHX_RW_LOCK_UNLOCK_SHARED_SLOW.was],
         sites: vec![
-            Site::new(ENSURE_SITE_1, ENSURE_WINDOW_FN, detour_ensure as *const ()),
-            Site::new(ENSURE_SITE_2, ENSURE_WINDOW_FN, detour_chat as *const ()),
+            Site::new(HISTORY_ENSURE_WINDOW_SITE, HISTORY_ENSURE_WINDOW.was, history_ensure_window_hook as *const ()),
+            Site::new(HISTORY_ENSURE_WINDOW_CHAT_SITE, HISTORY_ENSURE_WINDOW.was, history_ensure_window_chat_hook as *const ()),
             // The user panel's render: first thing, it takes the client of the account it shows
-            Site::new(PANEL_SITE, PANEL_FN, detour_panel as *const ()),
+            Site::new(USER_PANEL_SELECT_SITE, USER_PANEL_SELECT.was, user_panel_select_hook as *const ()),
             // Not needed: early post-login `&Client` capture sites so `with_pinned_client` works before any text channel opens.
-            Site::optional(QUEST_BAR_SITE, QUEST_BAR_STATE_FN, detour_quest_bar_state as *const ()),
-            Site::optional(REFRESH_QUESTS_SITE, REFRESH_QUESTS_FN, detour_refresh_quests as *const ()),
+            Site::optional(QUESTS_BAR_STATE_SITE, QUESTS_BAR_STATE.was, quests_bar_state_hook as *const ()),
+            Site::optional(QUESTS_REFRESH_SITE, QUESTS_REFRESH.was, quests_refresh_hook as *const ()),
         ],
         hook: None,
         data: &[],
@@ -108,21 +104,21 @@ pub(super) fn group() -> Group {
             (0x0615_4275, &[0x90, 0x89, 0xc3]),
             // User panel render: `client.clone()` into a local, then the call with `rcx = &Client`
             (0x08d5_6010, &[0x90, 0x48, 0x8b, 0x00, 0xf0, 0x48, 0xff, 0x00, 0x0f, 0x8e, 0x2e, 0x57, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0xc8, 0x36, 0x00, 0x00, 0x48, 0x89, 0x01]),
-            (PANEL_FN, &[0x55, 0x56, 0x48, 0x81, 0xec, 0xe8, 0x04, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x04, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0xe8]),
+            (USER_PANEL_SELECT.was, &[0x55, 0x56, 0x48, 0x81, 0xec, 0xe8, 0x04, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0x60, 0x04, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0xe8]),
             // `ops::history::ensure_window(&Client, channel_id: u64, flag: u8) -> u8`
-            (ENSURE_WINDOW_FN, &[0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0x54, 0x24, 0x30, 0x44, 0x88, 0x44, 0x24, 0x2f, 0x4c, 0x8d, 0x0d, 0x23, 0x62, 0x66, 0x0b, 0x48, 0x8d, 0x54, 0x24, 0x30]),
+            (HISTORY_ENSURE_WINDOW.was, &[0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0x54, 0x24, 0x30, 0x44, 0x88, 0x44, 0x24, 0x2f, 0x4c, 0x8d, 0x0d, 0x23, 0x62, 0x66, 0x0b, 0x48, 0x8d, 0x54, 0x24, 0x30]),
             // `ops::history::preload_channel(&Client, channel_id: u64, guild_hint_tag: u64, guild_hint_id: u64) -> u8`
-            (PRELOAD_CHANNEL_FN, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8d, 0xac]),
+            (HISTORY_PRELOAD_CHANNEL.was, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8d, 0xac]),
             (0x0c8e_2354, &[0x48, 0x89, 0xce, 0x48, 0x89, 0x95, 0x70, 0x01, 0x00, 0x00, 0x4c, 0x89, 0x85, 0xe0, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x8d, 0xe8, 0x00, 0x00, 0x00]),
             // `ops::history::fetch_channel_messages` prologue
-            (FETCH_CHANNEL_MESSAGES_FN, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80]),
+            (HISTORY_FETCH_MESSAGES.was, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80]),
             // `state_access::self_user_id` (+0x7e8 CacheLock ptr, +0x3880 tag != 2, +0x38a8 user_id)
             (0x0c84_5b8f, &[0x48, 0x8b, 0x02, 0x48, 0x8b, 0x90, 0xe8, 0x07, 0x00, 0x00, 0x48, 0x83, 0xc2, 0x10]),
             (0x0c84_5bb1, &[0x4c, 0x8b, 0xb9, 0x80, 0x38, 0x00, 0x00, 0x49, 0x83, 0xff, 0x02, 0x74, 0x07, 0x4c, 0x8b, 0xb1, 0xa8, 0x38, 0x00, 0x00]),
             // `CacheLock::read` CAS + `+0xbd90` barrier check
             (0x0d35_acc0, &[0xf0, 0x48, 0x0f, 0xb1, 0x0e, 0x75, 0x3f, 0x48, 0x83, 0xbe, 0x90, 0xbd, 0x00, 0x00, 0x00, 0x74, 0x4c]),
             // `parking_lot::RawRwLock::unlock_shared_slow`
-            (UNLOCK_SHARED_SLOW_FN, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48]),
+            (PHX_RW_LOCK_UNLOCK_SHARED_SLOW.was, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48]),
         ],
     }
 }
@@ -175,8 +171,7 @@ unsafe fn read_cache<R>(lock_ptr: usize, read: impl FnOnce(usize) -> R) -> Optio
     };
     let prev = lock.fetch_sub(0x10, Ordering::Release);
     if (prev & !0xd) == 0x12 {
-        let slow: unsafe extern "C" fn(usize) = transmute(at(UNLOCK_SHARED_SLOW_FN));
-        slow(lock_ptr);
+        PhxRwLock::unlock_shared_slow(lock_ptr);
     }
     result
 }
@@ -234,12 +229,7 @@ fn capture(arc_inner: usize, user_id: u64, revision: u64) {
     }
 }
 
-type EnsureWindowFn = unsafe extern "C" fn(*const *const u8, u64, u8) -> u8;
-type PanelFn = unsafe extern "C" fn(*const *const u8) -> usize;
-type QuestBarStateFn = unsafe extern "C" fn(*const *const u8) -> u8;
-type RefreshQuestsFn = unsafe extern "C" fn(*const *const u8);
-
-unsafe fn observe_client_slot(client: *const *const u8) {
+unsafe fn observe_client_slot(client: ClientRef) {
     if available() && !client.is_null() {
         let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             let arc_inner = client.read() as usize;
@@ -255,22 +245,21 @@ unsafe fn observe_client_slot(client: *const *const u8) {
     }
 }
 
-unsafe extern "C" fn detour_ensure(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
+unsafe extern "C" fn history_ensure_window_hook(client: ClientRef, channel_id: u64, flag: u8) -> u8 {
     observe_client_slot(client);
-    let orig: EnsureWindowFn = transmute(at(ENSURE_WINDOW_FN));
-    orig(client, channel_id, flag)
+    HISTORY_ENSURE_WINDOW.get()(client, channel_id, flag)
 }
 
 /// The chat list lays out this channel's messages
-unsafe extern "C" fn detour_chat(client: *const *const u8, channel_id: u64, flag: u8) -> u8 {
+unsafe extern "C" fn history_ensure_window_chat_hook(client: ClientRef, channel_id: u64, flag: u8) -> u8 {
     if available() {
         let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(|| crate::pages::chat_laid_out(channel_id)));
     }
-    detour_ensure(client, channel_id, flag)
+    history_ensure_window_hook(client, channel_id, flag)
 }
 
 /// The user panel is drawn for this client's account
-unsafe extern "C" fn detour_panel(client: *const *const u8) -> usize {
+unsafe extern "C" fn user_panel_select_hook(client: ClientRef) -> usize {
     if available() && !client.is_null() {
         let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             // Read every time, the client Evi has too: this is how Evi learns of an account switch.
@@ -282,20 +271,17 @@ unsafe extern "C" fn detour_panel(client: *const *const u8) -> usize {
             }
         })));
     }
-    let orig: PanelFn = transmute(at(PANEL_FN));
-    orig(client)
+    USER_PANEL_SELECT.get()(client)
 }
 
-unsafe extern "C" fn detour_quest_bar_state(client: *const *const u8) -> u8 {
+unsafe extern "C" fn quests_bar_state_hook(client: ClientRef) -> u8 {
     observe_client_slot(client);
-    let orig: QuestBarStateFn = transmute(at(QUEST_BAR_STATE_FN));
-    orig(client)
+    QUESTS_BAR_STATE.get()(client)
 }
 
-unsafe extern "C" fn detour_refresh_quests(client: *const *const u8) {
+unsafe extern "C" fn quests_refresh_hook(client: ClientRef) {
     observe_client_slot(client);
-    let orig: RefreshQuestsFn = transmute(at(REFRESH_QUESTS_FN));
-    orig(client);
+    QUESTS_REFRESH.get()(client);
 }
 
 /// Long enough for Phoenix to finish a write to its cache, short enough for any thread
@@ -407,12 +393,7 @@ pub(crate) fn trigger_fetch(channel_id: u64, trigger: FetchTrigger) -> bool {
     if channel_id == 0 {
         return false;
     }
-    with_pinned_client(|client| unsafe {
-        let preload_fn: unsafe extern "C" fn(*const *const u8, u64, u64, u64) -> u8 =
-            transmute(at(PRELOAD_CHANNEL_FN));
-        preload_fn(client, channel_id, 0u64, 0u64) != 0
-    })
-    .unwrap_or(false)
+    with_pinned_client(|client| unsafe { History::preload_channel(client, channel_id) }).unwrap_or(false)
 }
 
 #[cfg(test)]

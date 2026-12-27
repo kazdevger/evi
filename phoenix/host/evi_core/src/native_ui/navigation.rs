@@ -1,11 +1,11 @@
 //! Navigation in the active GPUI app. Found via Phoenix's deep-link strings (scans.rs);
 //! only a validated numeric destination opens synchronously.
 use super::*;
+use crate::phx::{Navigation, NAVIGATION_OPEN_LINK};
 use evi_plugin::links::Destination;
 use std::collections::HashSet;
 
 static READY: AtomicBool = AtomicBool::new(false);
-static OPEN_FN: OnceLock<usize> = OnceLock::new();
 
 pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire)
@@ -55,7 +55,7 @@ fn scan_open(img: &Image) -> Result<usize, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let open = find(img)?;
-    let _ = OPEN_FN.set(open);
+    NAVIGATION_OPEN_LINK.found(open);
     READY.store(true, Ordering::Release);
     Ok(())
 }
@@ -70,7 +70,6 @@ pub(crate) fn route(d: Destination) -> String {
 }
 
 pub(crate) unsafe fn open(app: usize, d: Destination) {
-    let Some(&addr) = OPEN_FN.get() else { return };
     if cfg!(test) || !available() || app == 0 || crate::discord::confirmed().is_none() {
         return;
     }
@@ -78,9 +77,7 @@ pub(crate) unsafe fn open(app: usize, d: Destination) {
     if current == 0 || crate::pages::MAIN.try_lock().ok().and_then(|m| *m) != Some(current) {
         return;
     }
-    let link = route(d);
-    let go: unsafe extern "C" fn(*const u8, usize, usize) = std::mem::transmute(addr);
-    go(link.as_ptr(), link.len(), app);
+    Navigation::open_link(app, &route(d));
 }
 
 #[test]

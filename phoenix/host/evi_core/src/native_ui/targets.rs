@@ -1,5 +1,6 @@
 //! chat/context_menu.rs and nav/menus/group_dm.rs: identify action vtables before reading captured IDs.
 use super::*;
+use crate::phx::MENU_MESSAGE_ROW;
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -208,7 +209,7 @@ fn handlers(see: &Seen) -> Option<Vec<u32>> {
 
     // The message menu's: every action has its arm in the function that makes the rows, and another
     // in the one that names them. The tables end where one leads out of its function.
-    let (row, name_of) = (place(ROW)?, called(&see.read(place(NAME_OF)?)?)?);
+    let (row, name_of) = (place(MENU_MESSAGE_ROW.was)?, called(&see.read(place(NAME_OF)?)?)?);
     let (arms, trace) = switch(see, row, 2)?;
     let (names, _) = switch(see, name_of, 0)?;
     let arm = |table: u32, number: u32, function: u32| {
@@ -271,7 +272,7 @@ pub(super) fn group() -> Group {
             // Where `handlers` starts reading
             (EDIT_KEY, &[0x48, 0x8d, 0x15, 0xd7, 0x1a, 0x89, 0x11]),
             (LEAVE_KEY, &[0x48, 0x8d, 0x15, 0x2a, 0x17, 0x89, 0x11]),
-            (ROW, &[0x55]),
+            (MENU_MESSAGE_ROW.was, &[0x55]),
             (NAME_OF, &[0xe8, 0x2c, 0x24, 0xe1, 0xff]),
             (0x02b8d08c, &[0x48, 0x89, 0x7c, 0x24, 0x20, 0x48, 0x8d, 0x8d, 0x70, 0xc, 0, 0, 0x48, 0x8d, 0x95, 0x50, 0xa, 0, 0, 0x45, 0x31, 0xc0, 0xe8, 8, 0x80, 0xe3, 0xff]),
             (0x02b8d453, &[0x48, 0x89, 0x7c, 0x24, 0x20, 0x48, 0x8d, 0x8d, 0x70, 0xc, 0, 0, 0x48, 0x8d, 0x95, 0x50, 0xa, 0, 0, 0x45, 0x31, 0xc0, 0xe8, 0xe2, 0x7c, 0xe3, 0xff]),
@@ -306,8 +307,7 @@ const HANDLERS: [usize; 9] = [EDIT, LEAVE, REACTIONS, REPORT, SINGLE[0], SINGLE[
 /// In the function that makes the group menu: the names of its two items
 const EDIT_KEY: usize = 0x02b8_d05a;
 const LEAVE_KEY: usize = 0x02b8_d41a;
-/// The function that makes one row of the message menu, and in it, the call that names an action
-const ROW: usize = 0x0624_1d72;
+/// In `MENU_MESSAGE_ROW`: the call that names an action
 const NAME_OF: usize = 0x0624_2037;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +461,7 @@ mod tests {
         }
         /// Where `settle` takes the handlers to be, were its places found here
         fn settled(&self) -> Option<Vec<u32>> {
-            let mut found: crate::places::known::Places = [(EDIT_KEY, 0x100), (LEAVE_KEY, 0x111), (ROW, 0x1000), (NAME_OF, NAMING)].into_iter().map(|(was, now)| (was as u32, (now as u32, false))).collect();
+            let mut found: crate::places::known::Places = [(EDIT_KEY, 0x100), (LEAVE_KEY, 0x111), (MENU_MESSAGE_ROW.was, 0x1000), (NAME_OF, NAMING)].into_iter().map(|(was, now)| (was as u32, (now as u32, false))).collect();
             found.insert(REPORT as u32, (0x666, true));
             settle(&mut found, &|at, n| self.0.get(at..at + n));
             let all: Vec<u32> = HANDLERS.iter().filter_map(|&h| found.get(&(h as u32)).filter(|f| f.1).map(|f| f.0)).collect();
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn handlers_are_read_by_their_actions_names() {
         let places = super::super::places();
-        for start in [EDIT_KEY, LEAVE_KEY, ROW, NAME_OF] {
+        for start in [EDIT_KEY, LEAVE_KEY, MENU_MESSAGE_ROW.was, NAME_OF] {
             assert!(places.contains(&(start as u32)), "+{start:#x}");
         }
         let numbers = |n: [usize; 7]| Some([0x6800, 0x6830].into_iter().chain(n.map(|n| table(n) as u32)).collect::<Vec<_>>());

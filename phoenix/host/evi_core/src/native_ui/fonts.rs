@@ -1,8 +1,8 @@
 //! Substitute only Phoenix's default inline font families during GPUI font resolution.
 //! Found dynamically via GPUI's "failed to load font " error path (scans.rs) and hooked
-//! via 2 GenericDetours (`LOCAL` + `SHARED`) with a TLS-safe re-entry guard.
+//! in two places (local and shared) with a TLS-safe re-entry guard.
 use super::*;
-use retour::GenericDetour;
+use crate::phx::{TEXT_SYSTEM_RESOLVE_FONT_LOCAL, TEXT_SYSTEM_RESOLVE_FONT_SHARED};
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -12,10 +12,7 @@ use std::{
     sync::RwLock,
 };
 
-type ResolveFn = unsafe extern "C" fn(*mut u8, *const u8) -> usize;
 type Families = [[u8; 24]; 2];
-static LOCAL_HOOK: OnceLock<GenericDetour<ResolveFn>> = OnceLock::new();
-static SHARED_HOOK: OnceLock<GenericDetour<ResolveFn>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CURRENT: RwLock<Option<Families>> = RwLock::new(None);
@@ -102,9 +99,9 @@ fn scan_resolvers(img: &Image) -> Result<(usize, usize), String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let (local_addr, shared_addr) = find(img)?;
-    crate::hook::install(&LOCAL_HOOK, std::mem::transmute::<usize, ResolveFn>(local_addr), local as ResolveFn).map_err(|e| format!("local font {e}"))?;
-    if let Err(e) = crate::hook::install(&SHARED_HOOK, std::mem::transmute::<usize, ResolveFn>(shared_addr), shared as ResolveFn) {
-        let _ = LOCAL_HOOK.get().unwrap().disable();
+    TEXT_SYSTEM_RESOLVE_FONT_LOCAL.install(local_addr, text_system_resolve_font_local_hook).map_err(|e| format!("local font {e}"))?;
+    if let Err(e) = TEXT_SYSTEM_RESOLVE_FONT_SHARED.install(shared_addr, text_system_resolve_font_shared_hook) {
+        let _ = TEXT_SYSTEM_RESOLVE_FONT_LOCAL.original().disable();
         return Err(format!("shared font {e}"));
     }
     READY.store(true, Ordering::Release);
@@ -115,7 +112,7 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
 }
 
 fn inline(name: &str) -> Option<[u8; 24]> {
-    crate::gpui_abi::encode_smol_inline(name)
+    crate::phx::abi::encode_smol_inline(name)
 }
 
 pub(crate) fn pair(main: &str, mono: &str) -> Option<Families> {
@@ -173,15 +170,15 @@ unsafe fn substituted(src: *const u8) -> Option<Font> {
     substitute(src, CURRENT.try_read().ok().and_then(|s| *s)?)
 }
 
-unsafe extern "C" fn local(system: *mut u8, font: *const u8) -> usize {
-    let orig = LOCAL_HOOK.get().unwrap();
+unsafe extern "C" fn text_system_resolve_font_local_hook(system: *mut u8, font: *const u8) -> usize {
+    let orig = TEXT_SYSTEM_RESOLVE_FONT_LOCAL.original();
     let _guard = LocalGuard(IN_LOCAL.try_with(|c| c.replace(true)).unwrap_or(false));
     let replaced = catch_unwind(|| substituted(font)).ok().flatten();
     orig.call(system, replaced.as_ref().map_or(font, |f| ptr::from_ref(f).cast()))
 }
 
-unsafe extern "C" fn shared(system: *mut u8, font: *const u8) -> usize {
-    let orig = SHARED_HOOK.get().unwrap();
+unsafe extern "C" fn text_system_resolve_font_shared_hook(system: *mut u8, font: *const u8) -> usize {
+    let orig = TEXT_SYSTEM_RESOLVE_FONT_SHARED.original();
     let replaced = catch_unwind(|| {
         if IN_LOCAL.try_with(Cell::get).unwrap_or(false) {
             return None;

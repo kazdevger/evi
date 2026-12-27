@@ -5,33 +5,8 @@
 //! instructions, which show where it reads every argument. Anything else and it stays off. None of
 //! them needs Phoenix's runtime on the calling thread.
 use super::*;
-use std::{collections::HashSet, mem::transmute};
-
-static JOIN: AtomicUsize = AtomicUsize::new(0);
-static LEAVE: AtomicUsize = AtomicUsize::new(0);
-static STATUS: AtomicUsize = AtomicUsize::new(0);
-
-type Client = *const *const u8;
-/// `(out, &Client, channel, mute, deafen)`; the last two are added to what you chose in Phoenix
-type JoinFn = unsafe extern "C" fn(*mut Outcome, Client, u64, bool, bool) -> *mut Outcome;
-type LeaveFn = unsafe extern "C" fn(*mut Outcome, Client) -> *mut Outcome;
-/// `(out, &Client, status, ends in: Option<ms>, who asked: Option<&str>)`
-type StatusFn = unsafe extern "C" fn(*mut Outcome, Client, u8, u64, u64, *const u8, usize) -> *mut Outcome;
-/// Phoenix's `Result<(), Error>`. An error's text isn't freed: a few bytes, for a refused request.
-#[repr(C, align(16))]
-struct Outcome([u32; 32]);
-
-impl Outcome {
-    const fn new() -> Self {
-        Self([0; 32])
-    }
-    fn result(&self) -> Result<(), String> {
-        match self.0[0] {
-            u32::MAX => Ok(()),
-            kind => Err(format!("Phoenix refused (error {kind})")),
-        }
-    }
-}
+use crate::phx::{ClientRef, Status, Voice, STATUS_SET, VOICE_JOIN, VOICE_LEAVE};
+use std::collections::HashSet;
 
 const JOIN_HEAD: &str = "56 57 48 81 ec e8 00 00 00 48 89 d7 48 89 ce 0f b6 84 24 20 01 00 00 4c 89 44 24 ?? 44 88 4c 24 ?? 88 44 24 ?? 48 89 54 24";
 const LEAVE_HEAD: &str = "55 56 57 48 81 ec c0 00 00 00 48 8d ac 24 80 00 00 00 48 c7 45 ?? fe ff ff ff 48 89 d7 48 89 ce 48 8d 4d ?? 45 31 c0 41 b1 01 e8";
@@ -111,52 +86,41 @@ pub(crate) fn find_status(img: &Image) -> Result<usize, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let [join, leave] = find(img)?;
-    JOIN.store(join, Ordering::Release);
-    LEAVE.store(leave, Ordering::Release);
+    VOICE_JOIN.found(join);
+    VOICE_LEAVE.found(leave);
     Ok(())
 }
 
 pub(crate) unsafe fn install_status(img: &Image) -> Result<(), String> {
-    STATUS.store(find_status(img)?, Ordering::Release);
+    STATUS_SET.found(find_status(img)?);
     Ok(())
 }
 
 pub(crate) fn available() -> bool {
-    LEAVE.load(Ordering::Acquire) != 0 && history_ops::available()
+    VOICE_LEAVE.address().is_some() && history_ops::available()
 }
 
 pub(crate) fn can_status() -> bool {
-    STATUS.load(Ordering::Acquire) != 0 && history_ops::available()
+    STATUS_SET.address().is_some() && history_ops::available()
 }
 
 /// Waits a few milliseconds for Phoenix's locks, so never call this on its own threads
-fn on_client(op: &AtomicUsize, run: impl FnOnce(usize, *mut Outcome, Client)) -> Result<(), String> {
-    let f = op.load(Ordering::Acquire);
-    if f == 0 {
-        return Err("this Phoenix's operation wasn't found".into());
-    }
-    let mut out = Outcome::new();
-    history_ops::with_pinned_client(|client| run(f, &mut out, client)).ok_or("Phoenix's client for the account shown isn't known or is busy")?;
-    out.result()
+fn on_client(op: Option<usize>, run: impl FnOnce(ClientRef) -> Result<(), String>) -> Result<(), String> {
+    op.ok_or("this Phoenix's operation wasn't found")?;
+    history_ops::with_pinned_client(run).ok_or("Phoenix's client for the account shown isn't known or is busy")?
 }
 
 pub(crate) fn join_voice(channel: u64) -> Result<(), String> {
-    on_client(&JOIN, |f, out, client| unsafe {
-        transmute::<usize, JoinFn>(f)(out, client, channel, false, false);
-    })
+    on_client(VOICE_JOIN.address(), |client| unsafe { Voice::join(client, channel) })
 }
 
 pub(crate) fn leave_voice() -> Result<(), String> {
-    on_client(&LEAVE, |f, out, client| unsafe {
-        transmute::<usize, LeaveFn>(f)(out, client);
-    })
+    on_client(VOICE_LEAVE.address(), |client| unsafe { Voice::leave(client) })
 }
 
 /// `status`: online, idle, do not disturb, invisible, counted from 0
 pub(crate) fn set_status(status: u8, ends_in_ms: Option<u64>) -> Result<(), String> {
-    on_client(&STATUS, |f, out, client| unsafe {
-        transmute::<usize, StatusFn>(f)(out, client, status, ends_in_ms.is_some().into(), ends_in_ms.unwrap_or(0), std::ptr::null(), 0);
-    })
+    on_client(STATUS_SET.address(), |client| unsafe { Status::set(client, status, ends_in_ms) })
 }
 
 #[cfg(test)]
@@ -167,14 +131,5 @@ mod tests {
     fn nothing_runs_before_it_was_found() {
         assert!(!available() && !can_status());
         assert!(join_voice(1).is_err() && leave_voice().is_err() && set_status(0, None).is_err());
-    }
-
-    #[test]
-    fn answers_are_as_large_as_phoenix_writes() {
-        assert_eq!(std::mem::size_of::<Outcome>(), 0x80);
-        let mut out = Outcome::new();
-        assert!(out.result().is_err(), "an answer never written is no success");
-        out.0[0] = u32::MAX;
-        assert_eq!(out.result(), Ok(()));
     }
 }

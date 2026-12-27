@@ -2,7 +2,7 @@
 //! what was right-clicked from the menu's item ids and what its actions hold.
 //!
 //! Every app menu is a `Vec<MenuItem>` from a builder. Phoenix draws it one of two ways:
-//! - the menu view: the Vec goes through one conversion as an iterator (`collect` below), custom
+//! - the menu view: the Vec goes through one conversion as an iterator (`MENU_COLLECT_ITEMS`), custom
 //!   rows (sliders, checkboxes: DM, channel and server menus) included. Evi grows the Vec with
 //!   Phoenix's own reserve and appends its items there.
 //! - leyline rows: `discord-desktop-workspace/src/menu.rs`'s `to_leyline(out, items, len, prefix,
@@ -13,17 +13,16 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use retour::GenericDetour;
-
-use crate::gpui_abi::{self, rd, read_smol, DynVt};
+use crate::phx::{
+    abi::{self, rd, read_smol, DynVt},
+    Menu, MenuRow, MENU_COLLECT_ITEMS, MENU_ROW_NEW, MENU_ROW_SUBTEXT, MENU_ROW_TONE, MENU_ROW_WITH_ID, MENU_TO_LEYLINE, PHX_VEC_RESERVE_FOUND, SHARED_STRING_NEW_FOUND,
+};
 use crate::log;
 use crate::native_ui::menu as native;
 use crate::scan::Image;
 mod tree;
 pub(crate) use tree::Entry;
 
-type ToLeylineFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> *mut u8;
-static HOOK: OnceLock<GenericDetour<ToLeylineFn>> = OnceLock::new();
 /// A MenuItem's size, from the function's first `imul` by a constant
 static ITEM: AtomicUsize = AtomicUsize::new(0);
 
@@ -91,13 +90,15 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     let size = item_size(f).ok_or("a menu item's size wasn't found")?;
     ITEM.store(size, Ordering::Relaxed);
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, ToLeylineFn>(f), hook as ToLeylineFn).map_err(|e| format!("hook: {e}"))?;
+    MENU_TO_LEYLINE.install(f, menu_to_leyline_hook).map_err(|e| format!("hook: {e}"))?;
     log(&format!("menus: watching Phoenix's menus at {:#x} (items {size:#x} bytes)", f - img.base));
     match calibrate(img, size) {
         Ok(m) => {
+            let made = [MENU_ROW_NEW.address(), MENU_ROW_WITH_ID.address(), MENU_ROW_SUBTEXT.address(), MENU_ROW_TONE.address()];
+            let [row_new, with_id, subtext, tone] = made.map(|at| at.map_or(0, |at| at - img.base));
             log(&format!(
-                "menus: items made with Phoenix's functions (row new {:#x}, id {:#x}, subtext {:#x}, tone {:#x}); label at +{:#x}, id +{:#x}, subtext +{:#x}",
-                m.row_new - img.base, m.with_id - img.base, m.with_sub - img.base, m.tone - img.base, m.label, m.id, m.sub
+                "menus: items made with Phoenix's functions (row new {row_new:#x}, id {with_id:#x}, subtext {subtext:#x}, tone {tone:#x}); label at +{:#x}, id +{:#x}, subtext +{:#x}",
+                m.label, m.id, m.sub
             ));
             let _ = MAKE.set(m);
             crate::host::able("attach_menu", native::available());
@@ -135,8 +136,8 @@ unsafe fn snowflakes(item: *const u8) -> Vec<u64> {
 
 static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
 
-unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *const u8, prefix_len: usize) -> *mut u8 {
-    let orig = HOOK.get().unwrap();
+unsafe extern "C" fn menu_to_leyline_hook(out: *mut u8, items: *const u8, len: usize, prefix: *const u8, prefix_len: usize) -> *mut u8 {
+    let orig = MENU_TO_LEYLINE.original();
     if prefix_len != 0 || items.is_null() || len == 0 || len >= 200 {
         return orig.call(out, items, len, prefix, prefix_len);
     }
@@ -175,9 +176,6 @@ unsafe extern "C" fn hook(out: *mut u8, items: *const u8, len: usize, prefix: *c
 /// Phoenix's RawVec reserve(vec, len, additional, align, elem size) -> usize::MAX when it worked,
 /// found through MenuItem's grow_one: `sub rsp,0x28; mov rdx,[rcx]; mov qword [rsp+0x20],<size>;
 /// mov r8d,1; mov r9d,8; call reserve`
-type ReserveFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> usize;
-static RESERVE: AtomicUsize = AtomicUsize::new(0);
-
 fn find_reserve(img: &Image, size: usize) -> Option<usize> {
     let mut pat = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x11, 0x48, 0xc7, 0x44, 0x24, 0x20];
     pat.extend_from_slice(&(size as u32).to_le_bytes());
@@ -196,9 +194,6 @@ fn find_reserve(img: &Image, size: usize) -> Option<usize> {
 /// items go through before Phoenix draws them, custom rows (sliders, checkboxes) included, which
 /// to_leyline turns down. Phoenix calls a menu's builder, then hands its Vec to it as an iterator:
 /// `imul rdx,[rbx+0x10],<item size>` (the end) and the next call. Every such call has to agree.
-type CollectFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
-static COLLECT: OnceLock<GenericDetour<CollectFn>> = OnceLock::new();
-
 fn find_collect(img: &Image, size: usize) -> Result<usize, String> {
     let mut pat = vec![0x48, 0x69, 0x53, 0x10];
     pat.extend_from_slice(&(size as u32).to_le_bytes());
@@ -246,7 +241,7 @@ unsafe fn install_collect(img: &Image) {
         log("menus: Phoenix's Vec reserve wasn't found");
         return;
     };
-    RESERVE.store(reserve, Ordering::Relaxed);
+    PHX_VEC_RESERVE_FOUND.found(reserve);
     let f = match find_collect(img, size) {
         Ok(f) => f,
         Err(e) => {
@@ -254,14 +249,14 @@ unsafe fn install_collect(img: &Image) {
             return;
         }
     };
-    match crate::hook::install(&COLLECT, std::mem::transmute::<usize, CollectFn>(f), collect as CollectFn) {
+    match MENU_COLLECT_ITEMS.install(f, menu_collect_items_hook) {
         Ok(()) => log(&format!("menus: adding to menu views at {:#x} (reserve {:#x})", f - img.base, reserve - img.base)),
         Err(e) => log(&format!("menus: menu view hook: {e}")),
     }
 }
 
-unsafe extern "C" fn collect(out: *mut u8, iter: *mut u8, c: usize, d: usize) -> *mut u8 {
-    let orig = COLLECT.get().unwrap();
+unsafe extern "C" fn menu_collect_items_hook(out: *mut u8, iter: *mut u8, c: usize, d: usize) -> *mut u8 {
+    let orig = MENU_COLLECT_ITEMS.original();
     if !iter.is_null() {
         let _ = crate::cost::ui(crate::cost::Group::Menu, || std::panic::catch_unwind(|| add_to_iter(iter)));
     }
@@ -273,10 +268,7 @@ static ADDED: AtomicUsize = AtomicUsize::new(0);
 /// vec::IntoIter { buf, ptr, cap, end }: plugins' items appended, the buffer grown by Phoenix
 unsafe fn add_to_iter(iter: *mut u8) {
     let size = ITEM.load(Ordering::Relaxed);
-    let reserve = RESERVE.load(Ordering::Relaxed);
-    if size == 0 || reserve == 0 {
-        return;
-    }
+    let Some(reserve) = PHX_VEC_RESERVE_FOUND.get().filter(|_| size != 0) else { return };
     let (buf, ptr, cap, end): (usize, usize, usize, usize) = (rd(iter, 0), rd(iter, 8), rd(iter, 16), rd(iter, 24));
     if buf == 0 || ptr != buf || end < ptr || (end - ptr) % size != 0 {
         return;
@@ -293,7 +285,7 @@ unsafe fn add_to_iter(iter: *mut u8) {
     // RawVec { cap, ptr }
     let mut raw: [usize; 2] = [cap, buf];
     if cap < len + extra {
-        let r = std::mem::transmute::<usize, ReserveFn>(reserve)(raw.as_mut_ptr() as *mut u8, len, extra, 8, size);
+        let r = reserve(raw.as_mut_ptr() as *mut u8, len, extra, 8, size);
         if r != usize::MAX || raw[0] < len + extra || raw[1] == 0 {
             tree::release(&more);
             log(&format!("menus: Phoenix couldn't make room for plugins' items ({r:#x})"));
@@ -324,18 +316,8 @@ unsafe fn add_to_iter(iter: *mut u8) {
 // positions are written into Evi; where Evi reads Discord's items (their ids, for what was
 // right-clicked) it uses positions measured at startup by making an item with marker strings.
 
-type RowNewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, u8) -> *mut u8;
-type WithIdFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8, usize) -> *mut u8;
-type WithSubFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
-type ToneFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
-type SmolNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Make {
-    row_new: usize,
-    with_id: usize,
-    with_sub: usize,
-    tone: usize,
     /// Where an action item keeps its row, and the row's size
     row_at: usize,
     row_size: usize,
@@ -522,7 +504,7 @@ unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, 
     let mut row = vec![0u64; m.row_size / 8 + 8];
     let mut lbl = [0u8; 24];
     put_smol(lbl.as_mut_ptr(), label);
-    std::mem::transmute::<usize, RowNewFn>(m.row_new)(row.as_mut_ptr() as *mut u8, lbl.as_ptr(), check.is_some() as u8, check.unwrap_or(false) as u8);
+    MenuRow::new(row.as_mut_ptr() as *mut u8, &lbl, check);
     let mut a = vec![0u64; words];
     let p = a.as_mut_ptr() as *mut u8;
     *(p as *mut u64) = 2;
@@ -531,17 +513,17 @@ unsafe fn make(m: &Make, size: usize, label: &str, id: &str, sub: Option<&str>, 
     *(p.add(0x18) as *mut usize) = vt;
     std::ptr::copy_nonoverlapping(row.as_ptr() as *const u8, p.add(m.row_at), m.row_size);
     let mut b = vec![0u64; words];
-    std::mem::transmute::<usize, WithIdFn>(m.with_id)(b.as_mut_ptr() as *mut u8, p, id.as_ptr(), id.len());
+    MenuRow::with_id(b.as_mut_ptr() as *mut u8, p, id);
     if let Some(sub) = sub {
         let mut st = [0u8; 24];
         put_smol(st.as_mut_ptr(), sub);
         let mut c = vec![0u64; words];
-        std::mem::transmute::<usize, WithSubFn>(m.with_sub)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, st.as_ptr());
+        MenuRow::subtext(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, &st);
         b = c;
     }
     if red {
         let mut c = vec![0u64; words];
-        std::mem::transmute::<usize, ToneFn>(m.tone)(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, RED);
+        MenuRow::tone(c.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, RED);
         b = c;
     }
     b
@@ -563,11 +545,16 @@ unsafe fn calibrate(img: &Image, size: usize) -> Result<Make, String> {
     let smol_new = (w..w + 0x40).find_map(|k| rel_call(c, k, img.text.0)).ok_or("SmolStr::new wasn't found")?;
     let mut heap = [0u8; 24];
     let long = "evi-calibrating-a-long-string";
-    std::mem::transmute::<usize, SmolNewFn>(smol_new)(heap.as_mut_ptr(), long.as_ptr(), long.len());
+    SHARED_STRING_NEW_FOUND.found(smol_new);
+    SHARED_STRING_NEW_FOUND.get().unwrap()(heap.as_mut_ptr(), long.as_ptr(), long.len());
     if heap[0] != 0x19 {
         return Err(format!("SmolStr isn't laid out as expected ({:#x})", heap[0]));
     }
-    let mut m = Make { row_new, with_id, with_sub, tone, row_at, row_size, label: 0, id: 0, sub: 0 };
+    MENU_ROW_NEW.found(row_new);
+    MENU_ROW_WITH_ID.found(with_id);
+    MENU_ROW_SUBTEXT.found(with_sub);
+    MENU_ROW_TONE.found(tone);
+    let mut m = Make { row_at, row_size, label: 0, id: 0, sub: 0 };
     let plain = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, None, 0, 0);
     let red = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), true, None, 0, 0);
     let ticked = make(&m, size, "evi-calib-l", "evi-calib-i", Some("evi-calib-s"), false, Some(true), 0, 0);
@@ -678,10 +665,10 @@ static LABELS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Writes a SmolStr: inline up to 23 bytes, native on verified builds, else static
 unsafe fn put_smol(p: *mut u8, s: &str) {
     let native = MAKE.get().is_some_and(|m| tree::ready(m, ITEM.load(Ordering::Relaxed)));
-    if !gpui_abi::write_smol(p, s, native, |s| {
-        Some(gpui_abi::intern_capped(&LABELS, 512, s, true).unwrap_or("…"))
+    if !abi::write_smol(p, s, native, |s| {
+        Some(abi::intern_capped(&LABELS, 512, s, true).unwrap_or("…"))
     }) {
-        let _ = gpui_abi::write_smol(p, "…", false, |_| None);
+        let _ = abi::write_smol(p, "…", false, |_| None);
     }
 }
 

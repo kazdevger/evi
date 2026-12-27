@@ -20,17 +20,15 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use retour::GenericDetour;
 use serde_json::Value;
 
 use crate::badges::{Kind, Way};
 use crate::log;
+use crate::phx::{ReadAnswerFn, ANSWERS_READ_MESSAGES};
 use crate::scan::Image;
 
-type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
 /// JSON handed to Phoenix in place of Discord's, kept for good: nothing tells Evi when Phoenix is
 /// done with what it borrows from it
 static KEPT: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
@@ -77,7 +75,7 @@ fn list_of(event: &[u8]) -> Option<Vec<u8>> {
 
 unsafe fn read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
     let (json, len) = crate::badges::instead(json, len, || loaded_text(json, len));
-    READERS[slot].get().unwrap().call(out, json, len)
+    ANSWERS_READ_MESSAGES[slot].original().call(out, json, len)
 }
 
 /// `to_plugins`, timed: only what plugins add, not Phoenix's own read
@@ -111,7 +109,7 @@ unsafe fn to_plugins(json: *const u8, len: usize, ask: impl FnOnce(&mut [u8]) ->
 macro_rules! hooks {
     ($($name:ident = $slot:expr),*) => {
         $(unsafe extern "C" fn $name(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void { read($slot, out, json, len) })*
-        const HOOKS: [ReadFn; 4] = [$($name),*];
+        const ANSWERS_READ_MESSAGES_HOOKS: [ReadAnswerFn; 4] = [$($name),*];
     };
 }
 hooks!(read_0 = 0, read_1 = 1, read_2 = 2, read_3 = 3);
@@ -161,7 +159,7 @@ fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
     });
     match found.len() {
         0 => Err("no readers of messages".into()),
-        n if n > READERS.len() => Err(format!("{n} readers of messages")),
+        n if n > ANSWERS_READ_MESSAGES.len() => Err(format!("{n} readers of messages")),
         _ => Ok(found),
     }
 }
@@ -172,7 +170,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     match &way {
         Way::Readers(_) => {
             for (i, &r) in readers.iter().enumerate() {
-                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), HOOKS[i])?;
+                ANSWERS_READ_MESSAGES[i].install(r, ANSWERS_READ_MESSAGES_HOOKS[i])?;
             }
         }
         Way::Seeds(s) => s.install(Kind::Messages)?,

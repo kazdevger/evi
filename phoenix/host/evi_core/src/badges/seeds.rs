@@ -22,6 +22,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use crate::phx::{ReadAnyFn, ANSWERS_READ_ANY};
 use crate::scan::Image;
 
 /// `mov rax,r8; mov r8,[rcx]; mov r9,[rcx+8]; mov rcx,rdx; mov rdx,rax; jmp`: called with where the
@@ -164,9 +165,6 @@ fn reads(img: &Image, decode: usize, kind: Kind, most: usize, steps: &mut HashMa
     false
 }
 
-type TextFn = unsafe extern "C" fn(*const u8, usize, *mut c_void, *const [usize; 4]) -> *mut c_void;
-/// Phoenix's function, past Evi's hook; 0 until the hook is in
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// The `decode`s Evi changes something for, `EACH` for each of KINDS; 0 is none
 static WANTED: [AtomicUsize; EACH * KINDS.len()] = [const { AtomicUsize::new(0) }; EACH * KINDS.len()];
 static HOOKING: Mutex<()> = Mutex::new(());
@@ -174,7 +172,7 @@ static HOOKING: Mutex<()> = Mutex::new(());
 /// Every HTTP answer comes through here, on whichever thread waits for it: all but the few in
 /// WANTED go straight to Phoenix's function, with everything as it was
 #[unsafe(naked)]
-unsafe extern "C" fn text_entry(_json: *const u8, _len: usize, _slot: *mut c_void, _table: *const [usize; 4]) -> *mut c_void {
+unsafe extern "C" fn answers_read_any_entry(_json: *const u8, _len: usize, _slot: *mut c_void, _table: *const [usize; 4]) -> *mut c_void {
     core::arch::naked_asm!(
         "mov rax, [r9 + 0x18]",
         "lea r10, [rip + {wanted}]",
@@ -189,13 +187,13 @@ unsafe extern "C" fn text_entry(_json: *const u8, _len: usize, _slot: *mut c_voi
         "jmp {hook}",
         wanted = sym WANTED,
         n = const EACH * KINDS.len(),
-        original = sym ORIGINAL,
-        hook = sym text_hook,
+        original = sym ANSWERS_READ_ANY,
+        hook = sym answers_read_any_hook,
     )
 }
 
-unsafe extern "C" fn text_hook(json: *const u8, len: usize, slot: *mut c_void, table: *const [usize; 4]) -> *mut c_void {
-    let original: TextFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
+unsafe extern "C" fn answers_read_any_hook(json: *const u8, len: usize, slot: *mut c_void, table: *const [usize; 4]) -> *mut c_void {
+    let original: ReadAnyFn = std::mem::transmute(ANSWERS_READ_ANY.load(Ordering::Acquire));
     let decode = (*table)[3];
     let kind = WANTED.iter().position(|w| w.load(Ordering::Relaxed) == decode).map(|i| KINDS[i / EACH].0);
     let (json, len) = super::instead(json, len, || match kind? {
@@ -208,8 +206,8 @@ unsafe extern "C" fn text_hook(json: *const u8, len: usize, slot: *mut c_void, t
 
 unsafe fn install_at(text: usize, kind: Kind, decoders: &[usize]) -> Result<(), String> {
     let _one = HOOKING.lock().unwrap_or_else(|e| e.into_inner());
-    if ORIGINAL.load(Ordering::Acquire) == 0 {
-        crate::hook::install_raw(ORIGINAL.as_ptr(), text, text_entry as *const () as usize)?;
+    if ANSWERS_READ_ANY.load(Ordering::Acquire) == 0 {
+        crate::hook::install_raw(ANSWERS_READ_ANY.as_ptr(), text, answers_read_any_entry as *const () as usize)?;
     }
     let at = KINDS.iter().position(|k| k.0 == kind).unwrap_or(0) * EACH;
     for (w, &d) in WANTED[at..at + EACH].iter().zip(decoders) {
@@ -294,7 +292,7 @@ mod tests {
 
     fn read_into(decode: Decode, json: &[u8], slot: &mut Slot) -> *mut c_void {
         let table = [0, std::mem::size_of::<Slot>(), 8, decode as *const () as usize];
-        let text: TextFn = std::hint::black_box(text);
+        let text: ReadAnyFn = std::hint::black_box(text);
         unsafe { text(json.as_ptr(), json.len(), (slot as *mut Slot).cast(), &table) }
     }
 
@@ -330,7 +328,7 @@ mod tests {
         }
 
         unsafe { install_at(text as *const () as usize, Kind::Profile, &[profile as *const () as usize]) }.unwrap();
-        let first = ORIGINAL.load(Ordering::SeqCst);
+        let first = ANSWERS_READ_ANY.load(Ordering::SeqCst);
         assert_ne!(first, 0);
         // Only profiles so far
         as_it_is(badge_list, list);
@@ -340,7 +338,7 @@ mod tests {
         // The others use the same hook
         unsafe { install_at(text as *const () as usize, Kind::Badges, &[badge as *const () as usize, badge_list as *const () as usize]) }.unwrap();
         unsafe { install_at(text as *const () as usize, Kind::Messages, &[messages as *const () as usize]) }.unwrap();
-        assert_eq!(ORIGINAL.load(Ordering::SeqCst), first);
+        assert_eq!(ANSWERS_READ_ANY.load(Ordering::SeqCst), first);
         assert_eq!(ids(read(profile, &someone).unwrap(), "id").len(), 2);
         let numbers = ids(read(badge_list, list).unwrap(), "badge_id");
         assert!(numbers.len() > 1 && numbers.contains(&json!(1)), "{numbers:?}");
@@ -395,7 +393,7 @@ mod tests {
             Image::at(h.0 as usize).unwrap()
         };
         let seeds = find(&img).unwrap();
-        let text: TextFn = unsafe { std::mem::transmute(seeds.text) };
+        let text: ReadAnyFn = unsafe { std::mem::transmute(seeds.text) };
         let list = br#"[{"id":"1","channel_id":"82"}]"#;
         let read = |json: &[u8]| {
             let (mut slot, table) = (Slot::default(), [0, std::mem::size_of::<Slot>(), 8, from_de as *const () as usize]);

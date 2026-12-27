@@ -1,17 +1,20 @@
 //! Rows with a group each, so one that Discord rewrote is off alone.
 use super::{
-    lists::{px, Arena, Div},
+    lists::push_tagged,
     marks,
-    phoenix::{append_marks, DIV_APPEND, DIV_CENTER, DIV_MIN_WIDTH, DIV_NEW, DIV_ROW},
+    phoenix::append_marks,
     ICON,
 };
-use crate::native_ui::{at, offset, Arg, Extra, Group, Layout, Site};
+use crate::{
+    native_ui::{offset, Arg, Extra, Group, Layout, Site},
+    phx::{
+        AnyElement, Div, RetainedDiv, DIV_CHILD_ANY, PHX_VEC_PUSH_OPTION_DIV, RETAINED_DIV_CHILD_HOSTED, RETAINED_DIV_CHILD_PROFILE, RETAINED_DIV_CHILD_VOICE,
+    },
+};
 use evi_plugin::{Place, Slot};
 use std::{
     ffi::c_void,
-    mem::transmute,
     panic::catch_unwind,
-    ptr::null_mut,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -31,32 +34,26 @@ pub(super) fn ready(place: Place) -> bool {
     }
 }
 
-type Element = *mut c_void;
-type Child = unsafe extern "C" fn(Element, Element) -> Element;
-
 const GAP: f32 = 4.0;
 
 /// The person's icons in one spaced element, or null. Phoenix frees it with the row it's added to.
-unsafe fn strip(user: u64, place: Place, slot: Slot) -> Element {
+unsafe fn strip(user: u64, place: Place, slot: Slot) -> RetainedDiv {
     catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
         let mut icons = marks(user, place);
         icons.retain(|i| i.slot == slot);
         if icons.is_empty() {
-            return null_mut();
+            return RetainedDiv::NULL;
         }
-        let new: unsafe extern "C" fn() -> Element = transmute(at(DIV_NEW));
         // An empty element first: the space after it keeps the icons off the name
-        let mut strip = new();
+        let mut strip = RetainedDiv::new();
         append_marks(&mut strip, &icons, ICON, Some(GAP));
         strip
     }))
-    .unwrap_or(null_mut())
+    .unwrap_or(RetainedDiv::NULL)
 }
 
 const PROFILE_NAME_SITE: usize = 0x0116_053f;
-const PROFILE_NAME: usize = 0x0ab5_59e0;
 const PROFILE_BADGES_SITE: usize = 0x0116_03fa;
-const PROFILE_PARTS_PUSH: usize = 0x009e_7fb5;
 /// The profile view's own fields: whose it is, and which kind of view
 const PROFILE_USER: usize = 0x0115_d2db;
 const PROFILE_KIND: usize = 0x0116_054c;
@@ -69,8 +66,8 @@ pub(crate) fn popout_group() -> Group {
         layout: Layout { moves: &[&[PROFILE_USER], &[PROFILE_KIND, 0x0116_ca31]], ..Default::default() },
         uses: &[],
         sites: vec![
-            Site::with(PROFILE_BADGES_SITE, PROFILE_PARTS_PUSH, popout_badges as *const (), &[PROFILE_VIEW]),
-            Site::with(PROFILE_NAME_SITE, PROFILE_NAME, popout_name as *const (), &[PROFILE_VIEW]),
+            Site::with(PROFILE_BADGES_SITE, PHX_VEC_PUSH_OPTION_DIV.was, phx_vec_push_option_div_badges_hook as *const (), &[PROFILE_VIEW]),
+            Site::with(PROFILE_NAME_SITE, RETAINED_DIV_CHILD_HOSTED.was, retained_div_child_hosted_name_hook as *const (), &[PROFILE_VIEW]),
         ],
         hook: None,
         data: &[(0x1423_bf50, b"UserProfilePopout")],
@@ -89,9 +86,9 @@ pub(crate) fn popout_group() -> Group {
             (PROFILE_BADGES_SITE + 5, &[0x90, 0x40, 0x88, 0xb5, 0x95, 0x19, 0, 0]),
             (0x0116_0539, &[0x48, 0x89, 0xf1, 0x4c, 0x89, 0xf2]),
             (PROFILE_NAME_SITE + 5, &[0x90, 0x48, 0x89, 0x85, 0x20, 0x15, 0, 0, 0x0f, 0xb6, 0x87, 0x71, 0x2c, 0, 0]),
-            (PROFILE_NAME, &[0x55, 0x56, 0x48, 0x81, 0xec, 0xc8, 1, 0, 0, 0x48, 0x8d, 0xac, 0x24, 0x80, 0, 0, 0]),
-            (PROFILE_PARTS_PUSH, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x48]),
-            (PROFILE_PARTS_PUSH + 0x36, &[0x4d, 0x85, 0xc9, 0x74, 0x0b, 0x48, 0x8b, 0x46, 8, 0x4c, 0x89, 0x0c, 0xd0, 0x48, 0xff, 0xc2]),
+            (RETAINED_DIV_CHILD_HOSTED.was, &[0x55, 0x56, 0x48, 0x81, 0xec, 0xc8, 1, 0, 0, 0x48, 0x8d, 0xac, 0x24, 0x80, 0, 0, 0]),
+            (PHX_VEC_PUSH_OPTION_DIV.was, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x48]),
+            (PHX_VEC_PUSH_OPTION_DIV.was + 0x36, &[0x4d, 0x85, 0xc9, 0x74, 0x0b, 0x48, 0x8b, 0x46, 8, 0x4c, 0x89, 0x0c, 0xd0, 0x48, 0xff, 0xc2]),
         ],
     }
 }
@@ -105,30 +102,27 @@ fn place_of(kind: u8) -> Option<Place> {
     }
 }
 
-unsafe fn view_strip(view: *const u8, slot: Slot) -> Element {
+unsafe fn view_strip(view: *const u8, slot: Slot) -> RetainedDiv {
     let user = view.add(offset(PROFILE_USER, 0x2660) as usize).cast::<u64>().read_unaligned();
-    place_of(*view.add(offset(PROFILE_KIND, 0x2c71) as usize)).map_or(null_mut(), |place| strip(user, place, slot))
+    place_of(*view.add(offset(PROFILE_KIND, 0x2c71) as usize)).map_or(RetainedDiv::NULL, |place| strip(user, place, slot))
 }
 
-unsafe extern "C" fn popout_badges(parts: *mut c_void, badges: Element, view: *const u8) {
-    let push: unsafe extern "C" fn(*mut c_void, Element) = transmute(at(PROFILE_PARTS_PUSH));
+unsafe extern "C" fn phx_vec_push_option_div_badges_hook(parts: *mut c_void, badges: RetainedDiv, view: *const u8) {
+    let push = PHX_VEC_PUSH_OPTION_DIV.get();
     push(parts, badges);
     push(parts, view_strip(view, Slot::ProfileBadges));
 }
 
-unsafe extern "C" fn popout_name(row: Element, name: *mut c_void, view: *const u8) -> Element {
-    let add_name: Child = transmute(at(PROFILE_NAME));
-    let row = add_name(row, name);
+unsafe extern "C" fn retained_div_child_hosted_name_hook(row: RetainedDiv, name: *mut c_void, view: *const u8) -> RetainedDiv {
+    let row = RETAINED_DIV_CHILD_HOSTED.get()(row, name);
     let icons = view_strip(view, Slot::AfterName);
     if icons.is_null() {
         return row;
     }
-    let child: Child = transmute(at(DIV_APPEND));
-    child(row, icons)
+    row.child(icons)
 }
 
 const FULL_NAME_SITE: usize = 0x08e4_aa9f;
-const FULL_CHILD: usize = 0x08dd_7090;
 const FULL_USER: usize = 0x08e4_a971;
 
 /// Someone else's full profile. Your own is drawn at the popout's site, as kind 1.
@@ -147,7 +141,7 @@ pub(crate) fn profile_group() -> Group {
             ..Default::default()
         },
         uses: &[],
-        sites: vec![Site::with(FULL_NAME_SITE, FULL_CHILD, full_name as *const (), &[Extra::Value(Arg::R8, FULL_USER)])],
+        sites: vec![Site::with(FULL_NAME_SITE, RETAINED_DIV_CHILD_PROFILE.was, retained_div_child_profile_hook as *const (), &[Extra::Value(Arg::R8, FULL_USER)])],
         hook: None,
         data: &[(0x1725_fe2b, b"profile-name"), (0x1423_c193, b"UserProfileSidebar")],
         evidence: &[
@@ -208,29 +202,22 @@ pub(crate) fn profile_group() -> Group {
             (0x08e4_aa18, &[0x48, 0x8d, 0x96, 0x38, 1, 0, 0]),
             (0x08e4_aa99, &[0x48, 0x89, 0xf9, 0x48, 0x89, 0xc2]),
             (FULL_NAME_SITE + 5, &[0x90, 0x49, 0x89, 0xc6]),
-            (FULL_CHILD, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
+            (RETAINED_DIV_CHILD_PROFILE.was, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
         ],
     }
 }
 
-unsafe extern "C" fn full_name(name: Element, text: Element, user: u64) -> Element {
-    let add_text: Child = transmute(at(FULL_CHILD));
-    let name = add_text(name, text);
+unsafe extern "C" fn retained_div_child_profile_hook(name: RetainedDiv, text: RetainedDiv, user: u64) -> RetainedDiv {
+    let name = RETAINED_DIV_CHILD_PROFILE.get()(name, text);
     let icons = strip(user, Place::Profile, Slot::AfterName);
     if icons.is_null() {
         return name;
     }
     // The name isn't a flex row, and a long one may only shrink if the row around it can
-    let new: unsafe extern "C" fn() -> Element = transmute(at(DIV_NEW));
-    let row: unsafe extern "C" fn(Element) -> Element = transmute(at(DIV_ROW));
-    let center: unsafe extern "C" fn(Element) -> Element = transmute(at(DIV_CENTER));
-    let min_width: unsafe extern "C" fn(Element, f32) -> Element = transmute(at(DIV_MIN_WIDTH));
-    let child: Child = transmute(at(DIV_APPEND));
-    child(child(min_width(center(row(new())), 0.0), name), icons)
+    RetainedDiv::new().flex().items_center().min_width(0.0).child(name).child(icons)
 }
 
 const VOICE_NAME_SITE: usize = 0x122f_4842;
-const VOICE_CHILD: usize = 0x06c8_3d3c;
 const VOICE_USER: usize = 0x122f_279d;
 const VOICE_HANDLERS: usize = 0x122f_31e0;
 
@@ -245,7 +232,7 @@ pub(crate) fn voice_group() -> Group {
             ..Default::default()
         },
         uses: &[],
-        sites: vec![Site::with(VOICE_NAME_SITE, VOICE_CHILD, voice as *const (), &[Extra::Value(Arg::R8, VOICE_USER), Extra::Value(Arg::R9, VOICE_HANDLERS)])],
+        sites: vec![Site::with(VOICE_NAME_SITE, RETAINED_DIV_CHILD_VOICE.was, retained_div_child_voice_hook as *const (), &[Extra::Value(Arg::R8, VOICE_USER), Extra::Value(Arg::R9, VOICE_HANDLERS)])],
         hook: None,
         data: &[],
         evidence: &[
@@ -265,28 +252,26 @@ pub(crate) fn voice_group() -> Group {
             (0x122f_4810, &[0x48, 0x8b, 0x95, 0xe0, 3, 0, 0]),
             (0x122f_483f, &[0x48, 0x89, 0xc1]),
             (VOICE_NAME_SITE + 5, &[0x90, 0x48, 0x8b, 0x95, 0x58, 4, 0, 0]),
-            (VOICE_CHILD, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
+            (RETAINED_DIV_CHILD_VOICE.was, &[0x55, 0x56, 0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
         ],
     }
 }
 
-unsafe extern "C" fn voice(row: Element, name: Element, user: u64, handlers: *const usize) -> Element {
-    let add: Child = transmute(at(VOICE_CHILD));
+unsafe extern "C" fn retained_div_child_voice_hook(row: RetainedDiv, name: RetainedDiv, user: u64, handlers: *const usize) -> RetainedDiv {
+    let add = RETAINED_DIV_CHILD_VOICE.get();
     let icons = strip(user, Place::VoiceList, Slot::AfterName);
     if icons.is_null() {
         return add(row, name);
     }
-    let child: Child = transmute(at(DIV_APPEND));
     // A name a handler drew isn't a flex row, so the icons go beside it
     if !handlers.is_null() && *handlers.add(4) == 0 {
-        add(row, child(name, icons))
+        add(row, name.child(icons))
     } else {
-        child(add(row, name), icons)
+        add(row, name).child(icons)
     }
 }
 
 const ACTIVE_NAME_SITE: usize = 0x02ac_5b84;
-const ACTIVE_CHILD: usize = 0x0dcb_cd50;
 /// What the card's title is: 2 when it's one person's name
 const ACTIVE_KIND: usize = 0x02ac_53eb;
 /// In the frame of the function that builds a card: the party's first person, and the column the name goes into
@@ -299,7 +284,7 @@ pub(crate) fn active_now_group() -> Group {
         active: &ACTIVE_NOW,
         layout: Layout { apart: &[(0x02ac_2b8f, 0x02ac_39bc), (0x02ac_39ad, 0x02ac_428f), (PARTY_FIRST, 0x02ac_53c1)], ..Default::default() },
         uses: &[],
-        sites: vec![Site::with(ACTIVE_NAME_SITE, ACTIVE_CHILD, active_now as *const (), &[Extra::Register(Arg::R9, ACTIVE_KIND)])],
+        sites: vec![Site::with(ACTIVE_NAME_SITE, DIV_CHILD_ANY.was, div_child_any_active_now_hook as *const (), &[Extra::Register(Arg::R9, ACTIVE_KIND)])],
         hook: None,
         data: &[],
         evidence: &[
@@ -321,7 +306,7 @@ pub(crate) fn active_now_group() -> Group {
             (0x02ac_5b51, &[0x4c, 0x8d, 0x85, 0x70, 0x20, 0, 0]),
             (0x02ac_5b76, &[0x48, 0x8d, 0x8d, 0x90, 0x0f, 0, 0, 0x48, 0x8d, 0x95, 0x10, 0x18, 0, 0]),
             (ACTIVE_NAME_SITE + 5, &[0x90, 0x0f, 0x28, 0x85, 0x40, 0x22, 0, 0]),
-            (ACTIVE_CHILD, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78]),
+            (DIV_CHILD_ANY.was, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x78]),
             // Style: display flex, items centred
             (0x0cff_d74f, &[0xc6, 0x80, 0x77, 2, 0, 0, 1]),
             (0x0b52_4a83, &[0xc6, 0x80, 0x79, 2, 0, 0, 4]),
@@ -329,8 +314,8 @@ pub(crate) fn active_now_group() -> Group {
     }
 }
 
-unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64; 4], kind: u64) -> *mut Div {
-    let child: unsafe extern "C" fn(*mut Div, *mut Div, *mut [u64; 4]) -> *mut Div = transmute(at(ACTIVE_CHILD));
+unsafe extern "C" fn div_child_any_active_now_hook(out: *mut Div, column: *mut Div, name: *mut AnyElement, kind: u64) -> *mut Div {
+    let child = DIV_CHILD_ANY.get();
     let icons = catch_unwind(|| crate::cost::ui(crate::cost::Group::Rows, || {
         if kind != 2 {
             return vec![];
@@ -343,19 +328,17 @@ unsafe extern "C" fn active_now(out: *mut Div, column: *mut Div, name: *mut [u64
         return child(out, column, name);
     }
     let mut named = crate::cost::ui(crate::cost::Group::Rows, || {
-        let arena = Arena::get();
-        let (mut row, mut holder) = (arena.flex(), arena.div());
+        let (mut row, mut holder) = (Div::row(), Div::new());
         // A long name may shrink, the icons after it may not
         for div in [&mut row, &mut holder] {
-            px(arena.style_mut(div), 0x1f8, 0.0);
+            div.style_mut().min_width(0.0);
         }
-        arena.push_any(&mut holder, name);
-        let row_ptr = (&mut row as *mut Div).cast();
-        arena.child(row_ptr, &mut holder);
+        holder.push(name);
+        row.push_div(holder);
         for icon in &icons {
-            arena.tagged_box(row_ptr, &icon.url, ICON, GAP, icon.tag);
+            push_tagged(&mut row, &icon.url, ICON, GAP, icon.tag);
         }
-        arena.any(&mut row)
+        row.into_any()
     });
     child(out, column, &mut named)
 }

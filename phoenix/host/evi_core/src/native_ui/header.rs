@@ -4,11 +4,8 @@
 //! `Interactivity` `mouse_up_listeners` builder reused by `composer_actions`.
 use super::*;
 use crate::{
-    gpui_abi,
-    native_rows::{
-        glyph_url,
-        lists::{px, Arena, Div, CORNER_RADII},
-    },
+    native_rows::glyph_url,
+    phx::{self, abi::DynVt, Div, Hitbox, PhxVec, Style},
     plugins::{
         people,
         services::{self, HeaderIcon},
@@ -20,7 +17,6 @@ use evi_plugin::extensions::{
 };
 use std::{
     ffi::c_void,
-    mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, LazyLock},
 };
@@ -32,11 +28,7 @@ use windows::Win32::{
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-const HEADER_PINS_SITE: usize = 0x089f_d572;
-const HEADER_PINS_FN: usize = 0x0891_b9c0;
-const DIV_INTERACTIVITY: usize = 0x0cfe_a780;
-const VEC_GROW_DYN_FN: usize = 0x0025_f640;
-const HITBOX_HOVERED: usize = 0x0b92_d7d0;
+const CHAT_HEADER_ADD_PINS_SITE: usize = 0x089f_d572;
 const MOUSE_UP_VEC_OFF: usize = 0x1b0;
 /// GPUI's `MouseButton::Left`: `Navigate(Back | Forward)` takes 0 and 1. WM_LBUTTONUP passes 2 in
 /// 2.0.101989 (0x0f09_20fe), 2.0.102170 and 2.0.102203.
@@ -75,21 +67,21 @@ pub(super) fn group() -> Group {
         name: "native_header_actions",
         active: &READY,
         layout: Default::default(),
-        uses: &[DIV_INTERACTIVITY, VEC_GROW_DYN_FN, HITBOX_HOVERED],
-        sites: vec![Site::new(HEADER_PINS_SITE, HEADER_PINS_FN, detour as *const ())],
+        uses: &[phx::DIV_INTERACTIVITY.was, phx::PHX_VEC_GROW_ONE_DYN.was, phx::HITBOX_IS_HOVERED.was],
+        sites: vec![Site::new(CHAT_HEADER_ADD_PINS_SITE, phx::CHAT_HEADER_ADD_PINS.was, chat_header_add_pins_hook as *const ())],
         hook: None,
         data: &[],
         evidence: &[
-            // Channel header toolbar builder right before `call HEADER_PINS_FN`
+            // Channel header toolbar builder right before `call phx::CHAT_HEADER_ADD_PINS`
             (0x089f_d567, &[0x48, 0x8d, 0x8d, 0xe0, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x55, 0xd8]),
-            (HEADER_PINS_SITE + 5, &[0x90, 0x48, 0x8b, 0x85, 0xd8, 0x06, 0x00, 0x00]),
-            (HEADER_PINS_FN, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]),
+            (CHAT_HEADER_ADD_PINS_SITE + 5, &[0x90, 0x48, 0x8b, 0x85, 0xd8, 0x06, 0x00, 0x00]),
+            (phx::CHAT_HEADER_ADD_PINS.was, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]),
             // `Div::interactivity(&mut self) -> &mut Interactivity`
-            (DIV_INTERACTIVITY, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0x06]),
+            (phx::DIV_INTERACTIVITY.was, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0x06]),
             // `RawVec::<Box<dyn Fn>>::grow_one` (size 0x10, align 8)
-            (VEC_GROW_DYN_FN, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x11, 0x48, 0xc7, 0x44, 0x24, 0x20]),
+            (phx::PHX_VEC_GROW_ONE_DYN.was, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x11, 0x48, 0xc7, 0x44, 0x24, 0x20]),
             // `Hitbox::is_hovered(&self, window: &Window) -> bool`
-            (HITBOX_HOVERED, &[0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x09, 0x83, 0xba, 0x20, 0x1d]),
+            (phx::HITBOX_IS_HOVERED.was, &[0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x09, 0x83, 0xba, 0x20, 0x1d]),
             // `Interactivity::mouse_up_listeners` layout: +0x1b0 cap, +0x1b8 ptr, +0x1c0 len
             (0x0005_7225, &[0x48, 0x8b, 0x9e, 0xc0, 0x01, 0x00, 0x00, 0x48, 0x3b, 0x9e, 0xb0, 0x01, 0x00, 0x00]),
         ],
@@ -100,8 +92,8 @@ struct Click(Box<dyn Fn(HeaderAnchor)>);
 
 /// Rust's `drop_in_place::<Box<dyn Fn>>` runs `vtable[0](data)` and skips `__rust_dealloc`
 /// when `vtable[1]` (size) is 0, so GPUI frees `Click` through our allocator only.
-static MOUSE_UP_VT: LazyLock<gpui_abi::DynVt> = LazyLock::new(|| {
-    gpui_abi::DynVt([
+static MOUSE_UP_VT: LazyLock<DynVt> = LazyLock::new(|| {
+    DynVt([
         drop_click as *const () as usize,
         0,
         1,
@@ -135,9 +127,7 @@ unsafe extern "C" fn on_mouse_up(
         if !is_click(phase, *event.add(0x10)) {
             return;
         }
-        let hovered: unsafe extern "C" fn(*const c_void, *const c_void) -> bool =
-            transmute(at(HITBOX_HOVERED));
-        if !hovered(hitbox, window) {
+        if !Hitbox::is_hovered(hitbox, window) {
             return;
         }
         let click = &*data.cast::<Click>();
@@ -166,26 +156,16 @@ unsafe extern "C" fn on_mouse_up(
 }
 
 pub(super) unsafe fn attach_mouse_up(div: &mut Div, press: Box<dyn Fn(HeaderAnchor)>) {
-    let interactivity_fn: unsafe extern "C" fn(*mut Div) -> *mut u8 = transmute(at(DIV_INTERACTIVITY));
-    let grow_fn: unsafe extern "C" fn(*mut u8) = transmute(at(VEC_GROW_DYN_FN));
-    let interactivity = interactivity_fn(div);
+    let interactivity = div.interactivity();
     if interactivity.is_null() {
         return;
     }
-    let vec_ptr = interactivity.add(MOUSE_UP_VEC_OFF);
-    let cap = vec_ptr.cast::<usize>().read();
-    let len = vec_ptr.add(16).cast::<usize>().read();
-    if len == cap {
-        grow_fn(vec_ptr);
+    let listeners = &mut *interactivity.add(MOUSE_UP_VEC_OFF).cast::<PhxVec<[usize; 2]>>();
+    let vt: *const DynVt = &*MOUSE_UP_VT;
+    let click = Box::into_raw(Box::new(Click(press)));
+    if !listeners.push_dyn([click as usize, vt as usize]) {
+        drop(Box::from_raw(click));
     }
-    let buf = vec_ptr.add(8).cast::<*mut [usize; 2]>().read();
-    if buf.is_null() {
-        return;
-    }
-    let vt: *const gpui_abi::DynVt = &*MOUSE_UP_VT;
-    let boxed = Box::into_raw(Box::new(Click(press)));
-    buf.add(len).write([boxed as usize, vt as usize]);
-    vec_ptr.add(16).cast::<usize>().write(len + 1);
 }
 
 /// Logical pixels
@@ -195,70 +175,50 @@ fn icon_uri(icon: &HeaderIcon, argb: u32) -> Option<Arc<str>> {
     glyph_url(&Glyph { image: icon.image.clone(), argb: Some(argb), fallback: None }, ICON)
 }
 
-/// GPUI's `flex_none()`: no growing, no shrinking, basis auto
-unsafe fn flex_none(style: *mut u8) {
-    style.add(0xf0).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
-    style.add(0xf8).cast::<[u32; 2]>().write([1, 0.0_f32.to_bits()]);
-    style.add(0x238).cast::<u64>().write(0xffff_ffff);
-}
-
 /// As Phoenix's own toolbar and composer buttons: their icon centred, corners of 8 px
-unsafe fn button_style(style: *mut u8) {
-    flex_none(style);
-    for corner in 0..4 {
-        px(style, CORNER_RADII + 8 * corner, 8.0);
-    }
-    *style.add(0x275) = 0; // Position::Relative
-    *style.add(0x277) = 1; // Display::Flex
-    *style.add(0x279) = 4; // AlignItems::Center
-    *style.add(0x27c) = 4; // JustifyContent::Center
-    *style.add(0x27d) = 5; // CursorStyle::PointingHand
+unsafe fn button_style(style: Style) {
+    style.flex_none().corner_radius(8.0).relative().flex().items_center().justify_center().pointing_hand();
 }
 
 /// Appends up to 8 clickable 32x32 GPUI icon buttons (20x20 centered PNG `Img` + `MOUSE_UP_VT`)
-/// into `parent` (`*mut Div`). Caller must ensure `interactivity_ready()` and `native_rows`
-/// arena readiness (`Arena::get()`) hold.
+/// into `parent`. Caller must ensure `interactivity_ready()` and that `native_rows` is ready.
 pub(super) unsafe fn append_icon_buttons(
-    parent: *mut Div,
+    parent: &mut Div,
     mount: IconMount,
     icons: Vec<HeaderIcon>,
 ) {
-    if parent.is_null() || icons.is_empty() {
+    if icons.is_empty() {
         return;
     }
     let argb = people::interactive_argb();
-    let arena = Arena::get();
     for icon in icons.into_iter().take(8) {
         let Some(uri) = icon_uri(&icon, argb) else { continue };
-        let mut btn = arena.cell(32.0, 32.0);
-        button_style(arena.style_mut(&mut btn));
+        let mut btn = Div::sized(32.0, 32.0);
+        button_style(btn.style_mut());
 
-        let mut inner = arena.cell(ICON, ICON);
-        flex_none(arena.style_mut(&mut inner));
-        arena.push_image((&mut inner as *mut Div).cast(), &uri);
-        arena.child((&mut btn as *mut Div).cast(), &mut inner);
+        let mut inner = Div::sized(ICON, ICON);
+        inner.style_mut().flex_none();
+        inner.push_image(&uri);
+        btn.push_div(inner);
 
         attach_mouse_up(&mut btn, Box::new(move |anchor| {
             if matches!(services::mount_icon_pressed(mount.as_mount(), &icon, anchor), Some(Reply::Pass)) {
                 crate::render::open_plugin_dialog(icon.id.clone());
             }
         }));
-        arena.child(parent.cast(), &mut btn);
+        parent.push_div(btn);
     }
 }
 
-type PinsFn = unsafe extern "C" fn(*mut Div, *mut Div, *const c_void) -> *mut Div;
-
-unsafe extern "C" fn detour(out: *mut Div, input: *mut Div, ctx: *const c_void) -> *mut Div {
+unsafe extern "C" fn chat_header_add_pins_hook(out: *mut Div, input: *mut Div, ctx: *const c_void) -> *mut Div {
     if available() && !input.is_null() {
         let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             if let Some(icons) = services::header_icons() {
-                append_icon_buttons(input, IconMount::HeaderActions, icons);
+                append_icon_buttons(&mut *input, IconMount::HeaderActions, icons);
             }
         })));
     }
-    let orig: PinsFn = transmute(at(HEADER_PINS_FN));
-    orig(out, input, ctx)
+    phx::CHAT_HEADER_ADD_PINS.get()(out, input, ctx)
 }
 
 #[cfg(test)]
@@ -276,9 +236,9 @@ mod tests {
     #[test]
     fn a_button_has_round_corners_and_no_border() {
         let mut s = [0u8; 0x280];
-        unsafe { button_style(s.as_mut_ptr()) };
-        assert!(s[0x110..CORNER_RADII].iter().all(|b| *b == 0), "border widths");
-        for corner in s[CORNER_RADII..CORNER_RADII + 32].chunks(8) {
+        unsafe { button_style(Style::of(&mut s)) };
+        assert!(s[0x110..0x130].iter().all(|b| *b == 0), "border widths");
+        for corner in s[0x130..0x150].chunks(8) {
             assert_eq!(corner, [[0; 4], 8.0_f32.to_le_bytes()].concat());
         }
         assert_eq!([s[0x275], s[0x277], s[0x279], s[0x27c], s[0x27d]], [0, 1, 4, 4, 5]);

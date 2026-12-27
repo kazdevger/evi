@@ -15,38 +15,32 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HWND, RECT};
 
-use crate::native_rows::lists;
-use crate::native_ui::{at, offset, Check, Group, Layout};
+use crate::native_ui::{offset, Check, Group, Layout};
+use crate::phx::{self, AnyElement, App, Div, Window};
 use crate::{log, scan::Image};
 
-// ---- What Evi calls of GPUI's (places in 2.0.101989, native_ui.rs) -------------------------------------
+// ---- What Evi reads from GPUI's functions (places in 2.0.101989, native_ui.rs) ---------------------------
 
-/// `Window::layout_bounds(out, window, layout id)`: in logical px, scrolling included
-const LAYOUT_BOUNDS: usize = 0x0b95_b6d0;
-/// `App::notify(app, id's low half, high half)`: that view is drawn again
-const NOTIFY: usize = 0x0b92_9330;
-/// `Window::request_animation_frame`: reads which view is being drawn
-const VIEW: usize = 0x0b96_b3e0;
-const SCALE_AT: usize = LAYOUT_BOUNDS + 0x4e;
-const VIEWS_LEN_AT: usize = VIEW + 4;
-const VIEWS_AT: usize = VIEW + 0x10;
+const SCALE_AT: usize = phx::WINDOW_LAYOUT_BOUNDS.was + 0x4e;
+const VIEWS_LEN_AT: usize = phx::WINDOW_REQUEST_ANIMATION_FRAME.was + 4;
+const VIEWS_AT: usize = phx::WINDOW_REQUEST_ANIMATION_FRAME.was + 0x10;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
 const EVIDENCE: &[Check] = &[
-    (LAYOUT_BOUNDS + 0x38, &[0x83, 0xba, 0x88, 0x29, 0, 0, 2]),
+    (phx::WINDOW_LAYOUT_BOUNDS.was + 0x38, &[0x83, 0xba, 0x88, 0x29, 0, 0, 2]),
     // out, window, id; the window's scale
-    (LAYOUT_BOUNDS + 0x45, &[0x4c, 0x89, 0xc3, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xce, 0xf3, 0x0f, 0x10, 0x9a, 0xb8, 0x43, 0, 0]),
+    (phx::WINDOW_LAYOUT_BOUNDS.was + 0x45, &[0x4c, 0x89, 0xc3, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xce, 0xf3, 0x0f, 0x10, 0x9a, 0xb8, 0x43, 0, 0]),
     // x, y, then width and height
-    (LAYOUT_BOUNDS + 0x137, &[0xf3, 0x44, 0x0f, 0x11, 0x0e, 0xf3, 0x41, 0x0f, 0x16, 0xc1, 0xf3, 0x0f, 0x11, 0x46, 4, 0x44, 0x0f, 0x13, 0x56, 8, 0x48, 0x89, 0xf0]),
-    (NOTIFY + 0x23, &[0x45, 0x89, 0xc6, 0x41, 0x89, 0xd7, 0x48, 0x89, 0xcf]),
-    (VIEW, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x81, 0x40, 0x2e, 0, 0, 0x48, 0x85, 0xc0]),
+    (phx::WINDOW_LAYOUT_BOUNDS.was + 0x137, &[0xf3, 0x44, 0x0f, 0x11, 0x0e, 0xf3, 0x41, 0x0f, 0x16, 0xc1, 0xf3, 0x0f, 0x11, 0x46, 4, 0x44, 0x0f, 0x13, 0x56, 8, 0x48, 0x89, 0xf0]),
+    (phx::APP_NOTIFY.was + 0x23, &[0x45, 0x89, 0xc6, 0x41, 0x89, 0xd7, 0x48, 0x89, 0xcf]),
+    (phx::WINDOW_REQUEST_ANIMATION_FRAME.was, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x81, 0x40, 0x2e, 0, 0, 0x48, 0x85, 0xc0]),
     (VIEWS_AT, &[0x4c, 0x8b, 0x81, 0x38, 0x2e, 0, 0, 0x41, 0x8b, 0x54, 0xc0, 0xf8, 0x45, 0x8b, 0x44, 0xc0, 0xfc, 0x48, 0x83, 0xc4, 0x28]),
     // A div: made, styled (its width and height), handed over as any element
-    (lists::NEW, &[0x55, 0x56, 0x57, 0x48, 0x81, 0xec, 0x40, 5, 0, 0]),
-    (lists::STYLE, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 1, 0x48, 0x85, 0xc0]),
+    (phx::DIV_NEW.was, &[0x55, 0x56, 0x57, 0x48, 0x81, 0xec, 0x40, 5, 0, 0]),
+    (phx::DIV_STYLE_MUT.was, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 1, 0x48, 0x85, 0xc0]),
     (0x0cff_aea3, &[0xc7, 0x80, 0xe8, 1, 0, 0, 0xfe, 0xff, 0xff, 0xff]),
-    (lists::INTO_ANY, &[0xe9, 0x6b, 5, 0xea, 0xff]),
+    (phx::DIV_INTO_ANY.was, &[0xe9, 0x6b, 5, 0xea, 0xff]),
     (0x0ce9_e1f0, &[0x55, 0x56, 0x53, 0x48, 0x81, 0xec, 0x70, 1, 0, 0]),
 ];
 
@@ -56,15 +50,12 @@ pub(crate) fn group() -> Group {
         active: &READY,
         evidence: EVIDENCE,
         data: &[],
-        uses: &[LAYOUT_BOUNDS, NOTIFY, VIEW, lists::NEW, lists::STYLE, lists::INTO_ANY],
-        layout: Layout { moves: &[&[SCALE_AT], &[LAYOUT_BOUNDS + 0x38], &[VIEWS_LEN_AT, VIEWS_AT]], ..Default::default() },
+        uses: &[phx::WINDOW_LAYOUT_BOUNDS.was, phx::APP_NOTIFY.was, phx::WINDOW_REQUEST_ANIMATION_FRAME.was, phx::DIV_NEW.was, phx::DIV_STYLE_MUT.was, phx::DIV_INTO_ANY.was],
+        layout: Layout { moves: &[&[SCALE_AT], &[phx::WINDOW_LAYOUT_BOUNDS.was + 0x38], &[VIEWS_LEN_AT, VIEWS_AT]], ..Default::default() },
         sites: vec![],
         hook: None,
     }
 }
-
-type BoundsFn = unsafe extern "C" fn(*mut [f32; 4], *mut u8, u64) -> *mut [f32; 4];
-type NotifyFn = unsafe extern "C" fn(*mut u8, u32, u32);
 
 /// Phoenix's code, to tell its functions from anything else (start, end)
 static TEXT: OnceLock<(usize, usize)> = OnceLock::new();
@@ -202,9 +193,6 @@ pub unsafe fn body(body: *const u8, page: &'static str) -> Option<Body> {
 
 // ---- The element ---------------------------------------------------------------------------------------
 
-/// `AnyElement`: its arena's mark, itself, its table, and an arena of its own (none)
-type Any = [usize; 4];
-
 /// GPUI's div's table, and Evi's copy: request_layout, prepaint and paint are Evi's
 struct Wrapped {
     theirs: usize,
@@ -224,11 +212,12 @@ thread_local! {
 }
 
 /// `element(out, self, style, app)`: Phoenix lays the page out
-unsafe extern "C" fn element(out: *mut Any, _: *const u8, _style: *mut u8, _app: *mut u8) -> *mut Any {
-    let arena = lists::Arena::get();
-    arena.filling(out.cast());
+unsafe extern "C" fn element(out: *mut AnyElement, _: *const u8, _style: *mut u8, _app: *mut u8) -> *mut AnyElement {
+    let mut filling = Div::new();
+    filling.style_mut().width_full().height_full();
+    out.write(filling.into_any());
     let any = &mut *out;
-    let theirs = any[2];
+    let theirs = any[2] as usize;
     let w = WRAPPED.get_or_init(|| {
         let was = (theirs as *const [usize; 8]).read();
         let good = was[1] == DIV_SIZE && was[2] == 8 && code(was[0]) && was[3..].iter().all(|&f| code(f));
@@ -242,7 +231,7 @@ unsafe extern "C" fn element(out: *mut Any, _: *const u8, _style: *mut u8, _app:
         Some(Wrapped { theirs, was, ours })
     });
     match w {
-        Some(w) if w.theirs == theirs => any[2] = w.ours.as_ptr() as usize,
+        Some(w) if w.theirs == theirs => any[2] = w.ours.as_ptr() as u64,
         // An empty div stays, and Evi's page is drawn over it
         _ => crate::in_frame::off("GPUI's divs aren't as Evi knows them"),
     }
@@ -264,10 +253,7 @@ unsafe extern "C" fn request_layout(this: *mut u8, window: *mut u8, app: *mut u8
 unsafe extern "C" fn prepaint(this: *mut u8, window: *mut u8, app: *mut u8) {
     let f: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) = std::mem::transmute(was(PREPAINT));
     f(this, window, app);
-    let bounds: BoundsFn = std::mem::transmute(at(LAYOUT_BOUNDS));
-    let mut b = [0.0f32; 4];
-    bounds(&mut b, window, LAYOUT.get());
-    BOUNDS.set(b);
+    BOUNDS.set(Window::layout_bounds(window, LAYOUT.get()));
 }
 
 unsafe extern "C" fn paint(this: *mut u8, window: *mut u8, app: *mut u8) {
@@ -302,19 +288,13 @@ pub fn window() -> usize {
     WINDOW.load(Ordering::Acquire)
 }
 
-/// The App is in a `RefCell`, whose count of who has it comes right before it: -1 while something
-/// changes it, as now
-unsafe fn borrowed(app: usize) -> isize {
-    ((app - 8) as *const isize).read()
-}
-
 unsafe fn keep_view(window: *mut u8, app: *mut u8) {
     let field = |o: usize| window.add(o).cast::<usize>().read_unaligned();
     let len = field(offset(VIEWS_LEN_AT, 0x2e40) as usize);
     if len == 0 || len > 0x1000 {
         return crate::in_frame::off("no view is being drawn");
     }
-    if borrowed(app as usize) != -1 {
+    if App::borrowed(app) != -1 {
         return crate::in_frame::off("GPUI's App isn't kept as Evi knows it");
     }
     let id = (field(offset(VIEWS_AT, 0x2e38) as usize) as *const u64).add(len - 1).read_unaligned();
@@ -333,11 +313,10 @@ pub unsafe fn redraw(hwnd: HWND) -> bool {
     if app == 0 || id == 0 {
         return true;
     }
-    if borrowed(app) != 0 {
+    if App::borrowed(app as *mut u8) != 0 {
         return false;
     }
-    let notify: NotifyFn = std::mem::transmute(at(NOTIFY));
-    notify(app as *mut u8, id as u32, (id >> 32) as u32);
+    App::notify(app as *mut u8, id);
     // (GPUI draws when it's told to paint and something changed)
     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
     true
@@ -381,19 +360,5 @@ mod tests {
         assert!(device([0.0, 0.0, 0.0, 10.0], 1.0).is_none());
         assert!(device([0.0, f32::NAN, 5.0, 10.0], 1.0).is_none());
         assert!(device([0.0, 0.0, 5.0, 10.0], 0.0).is_none());
-    }
-
-    /// The count is right before what's in a RefCell, as long as Evi's compiler lays them out as
-    /// Phoenix's does (checked again with every paint)
-    #[test]
-    fn a_refcells_count_comes_first() {
-        struct App([usize; 4]);
-        let c = std::rc::Rc::new(std::cell::RefCell::new(App([7; 4])));
-        let at = c.as_ptr() as usize;
-        unsafe {
-            assert_eq!(borrowed(at), 0);
-            let g = c.borrow_mut();
-            assert_eq!((borrowed(at), g.0[0]), (-1, 7));
-        }
     }
 }

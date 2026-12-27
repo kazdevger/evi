@@ -8,17 +8,17 @@ use super::{
     header::{append_icon_buttons, interactivity_ready, IconMount},
     *,
 };
-use crate::{native_rows::lists::Div, plugins::services};
+use crate::{
+    phx::{Div, DIV_CHILDREN},
+    plugins::services,
+};
 use std::{
-    ffi::c_void,
-    mem::transmute,
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
 static READY: AtomicBool = AtomicBool::new(false);
 
 const BUTTON_ROW_SITE: usize = 0x0618_a34c;
-const DIV_CHILDREN_FN: usize = 0x0b1e_5170;
 
 pub(crate) fn available() -> bool {
     READY.load(Ordering::Acquire)
@@ -32,7 +32,7 @@ pub(super) fn group() -> Group {
         active: &READY,
         layout: Default::default(),
         uses: &[],
-        sites: vec![Site::new(BUTTON_ROW_SITE, DIV_CHILDREN_FN, detour as *const ())],
+        sites: vec![Site::new(BUTTON_ROW_SITE, DIV_CHILDREN.was, div_children_composer_buttons_hook as *const ())],
         hook: None,
         data: &[],
         evidence: &[
@@ -44,25 +44,22 @@ pub(super) fn group() -> Group {
             // out and the row
             (0x0618_a33e, &[0x48, 0x8d, 0x8d, 0x40, 0x1f, 0, 0, 0x48, 0x8d, 0x95, 0x60, 0x0f, 0, 0]),
             // `Div::children(out, row, Vec<AnyElement>)`: added to the row's own children at +0x40
-            (DIV_CHILDREN_FN, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x58, 0x48, 0x8d, 0x6c, 0x24, 0x50]),
+            (DIV_CHILDREN.was, &[0x55, 0x56, 0x48, 0x83, 0xec, 0x58, 0x48, 0x8d, 0x6c, 0x24, 0x50]),
             (0x0b1e_5183, &[0x48, 0x89, 0xce, 0x49, 0x8b, 0, 0x49, 0x8b, 0x48, 8, 0x4d, 0x8b, 0x40, 0x10, 0x49, 0xc1, 0xe0, 5]),
             (0x0b1e_51ac, &[0x48, 0x8d, 0x4a, 0x40, 0x48, 0x8d, 0x55, 0xd8]),
         ],
     }
 }
 
-type DivChildrenFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut c_void) -> *mut Div;
-
-unsafe extern "C" fn detour(out: *mut Div, row: *mut Div, buttons: *mut c_void) -> *mut Div {
+unsafe extern "C" fn div_children_composer_buttons_hook(out: *mut Div, row: *mut Div, buttons: *mut u8) -> *mut Div {
     if available() && !row.is_null() {
         let _ = crate::cost::ui(crate::cost::Group::Views, || catch_unwind(AssertUnwindSafe(|| {
             if let Some(icons) = services::composer_icons() {
-                append_icon_buttons(row, IconMount::ComposerActions, icons);
+                append_icon_buttons(&mut *row, IconMount::ComposerActions, icons);
             }
         })));
     }
-    let orig: DivChildrenFn = transmute(at(DIV_CHILDREN_FN));
-    orig(out, row, buttons)
+    DIV_CHILDREN.get()(out, row, buttons)
 }
 
 #[cfg(test)]

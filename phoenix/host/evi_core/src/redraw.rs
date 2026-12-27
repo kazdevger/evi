@@ -13,13 +13,13 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
+use crate::phx::WINDOW_REFRESH;
 use crate::scan::Image;
 
 /// All of `Window::refresh(window)`: nothing while the window is being drawn (its invalidator's phase),
 /// else `window.refreshing = true` and the invalidator made dirty
 const REFRESH: &str = "48 83 ec 28 48 89 c8 48 8b 89 ?? ?? 00 00 48 ba ff ff ff ff ff ff ff 7f 48 39 51 10 73 ?? 0f b6 51 70 80 c2 fd 80 fa fd 77 ?? c6 80 ?? ?? 00 00 01 b2 01 48 83 c4 28 e9";
 
-static CALL: AtomicUsize = AtomicUsize::new(0);
 /// The main window's `Window`, and the HWND it was seen for
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static HWND_OF: AtomicUsize = AtomicUsize::new(0);
@@ -39,7 +39,7 @@ pub fn find(img: &Image) -> Result<usize, String> {
 }
 
 pub fn install(img: &Image) -> Result<(), String> {
-    CALL.store(find(img)?, Ordering::Release);
+    unsafe { WINDOW_REFRESH.found(find(img)?) };
     Ok(())
 }
 
@@ -58,7 +58,7 @@ pub fn seen(scene: *const u8, size: [f32; 2]) {
 
 /// The whole window with its next frame (any thread, never waits)
 pub fn everything() {
-    if CALL.load(Ordering::Acquire) != 0 {
+    if WINDOW_REFRESH.address().is_some() {
         WANTED.store(true, Ordering::Release);
         crate::in_frame::send();
     }
@@ -67,7 +67,7 @@ pub fn everything() {
 /// As `everything`, at most twice a second for all plugins together: a plugin may change its buttons as
 /// often as it likes, such as for a running clock
 pub fn soon() {
-    if CALL.load(Ordering::Acquire) != 0 {
+    if WINDOW_REFRESH.address().is_some() {
         WANTED_SOON.store(true, Ordering::Release);
         crate::in_frame::send();
     }
@@ -79,8 +79,9 @@ fn wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
 
 /// Evi's message arrived in Phoenix's main window (its UI thread)
 pub unsafe fn answer(hwnd: HWND) {
-    let (call, window) = (CALL.load(Ordering::Acquire), WINDOW.load(Ordering::Relaxed));
-    if call == 0 || window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize {
+    let (Some(refresh), Some(call)) = (WINDOW_REFRESH.get(), WINDOW_REFRESH.address()) else { return };
+    let window = WINDOW.load(Ordering::Relaxed);
+    if window == 0 || HWND_OF.load(Ordering::Relaxed) != hwnd.0 as usize {
         return;
     }
     if !WANTED.load(Ordering::Acquire) {
@@ -104,7 +105,7 @@ pub unsafe fn answer(hwnd: HWND) {
     if WANTED_SOON.swap(false, Ordering::AcqRel) {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
-    std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(call)(window);
+    refresh(window);
     crate::native_ui::entries::made_again();
     let _ = InvalidateRect(hwnd, None, false);
 }

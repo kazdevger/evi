@@ -1,51 +1,17 @@
 //! Where every request of Phoenix's API client leaves.
 //!
 //! `HttpClient` builds a `Request` (address, headers, body) for each try and gives it to one small
-//! function, `dispatch(&HttpClient, &Arc<dyn Transport>, Request) -> BoxFuture`, which only picks
+//! function, `dispatch(&HttpClient, &Arc<dyn Transport>, HttpRequest) -> BoxFuture`, which only picks
 //! the transport and starts it. Rate limits, retries and captchas are all behind it, encoding and
 //! the network ahead. Evi reads the method, the address and, for a message, the body there, never
 //! the headers: your token is in them.
 use super::*;
-use crate::{gateway, gpui_abi::PhxString, plugins::services::rest::outgoing};
-use retour::GenericDetour;
+use crate::{
+    gateway,
+    phx::{HttpRequest, Pair, PhxBytes, HTTP_DISPATCH, PHX_BYTES_FROM_VEC, PHX_STRING_CLONE},
+    plugins::services::rest::outgoing,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
-/// A boxed future: its data and its vtable. Phoenix returns the two in rax and rdx, as Rust does
-/// (`extern "C"` would return them through a pointer the caller doesn't pass).
-pub(super) type Pair = (usize, usize);
-type DispatchFn = unsafe fn(usize, usize, *mut Request) -> Pair;
-type FromVecFn = unsafe extern "C" fn(*mut PhxBytes, *const [usize; 3]) -> *mut PhxBytes;
-
-/// `bytes::Bytes`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct PhxBytes {
-    vtable: *const [usize; 5],
-    pub(super) ptr: *const u8,
-    pub(super) len: usize,
-    data: usize,
-}
-
-impl PhxBytes {
-    /// Drop takes `data` itself; clone, the first in the table, takes its address
-    pub(super) unsafe fn release(&self) {
-        let drop: unsafe extern "C" fn(usize, *const u8, usize) = std::mem::transmute((*self.vtable)[4]);
-        drop(self.data, self.ptr, self.len);
-    }
-}
-
-/// The parts of Phoenix's request that Evi reads
-#[repr(C)]
-struct Request {
-    _headers: [u8; 0x60],
-    /// 1 and 3 are bytes, 3 with someone watching their progress
-    body: usize,
-    bytes: PhxBytes,
-    _progress: [usize; 2],
-    url: PhxString,
-    _timeouts: [usize; 4],
-    method: u8,
-}
 
 const BYTES: usize = 1;
 const WATCHED_BYTES: usize = 3;
@@ -53,8 +19,6 @@ const WATCHED_BYTES: usize = 3;
 /// Phoenix's numbers for them
 pub(super) const METHODS: [&str; 9] = ["OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH"];
 
-static HOOK: OnceLock<GenericDetour<DispatchFn>> = OnceLock::new();
-static MAKES_BYTES: OnceLock<(gateway::CloneFn, FromVecFn)> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn available() -> bool {
@@ -113,23 +77,15 @@ pub(crate) fn find(img: &Image) -> Result<Found, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
-    let _ = MAKES_BYTES.set((std::mem::transmute::<usize, gateway::CloneFn>(f.clone), std::mem::transmute::<usize, FromVecFn>(f.from_vec)));
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, DispatchFn>(f.dispatch), dispatch as DispatchFn).map_err(|e| format!("requests {e}"))?;
+    PHX_STRING_CLONE.found(f.clone);
+    PHX_BYTES_FROM_VEC.found(f.from_vec);
+    HTTP_DISPATCH.install(f.dispatch, http_dispatch_hook).map_err(|e| format!("requests {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Phoenix's `Bytes` of these bytes, in memory of Phoenix's own
-pub(super) unsafe fn bytes(v: &[u8]) -> Option<PhxBytes> {
-    let &(clone, from_vec) = MAKES_BYTES.get()?;
-    let vec = gateway::vec(clone, v)?;
-    let mut out = PhxBytes { vtable: std::ptr::null(), ptr: std::ptr::null(), len: 0, data: 0 };
-    from_vec(&mut out, &vec);
-    Some(out)
-}
-
-unsafe fn dispatch(client: usize, transport: usize, request: *mut Request) -> Pair {
-    let send = || HOOK.get().unwrap().call(client, transport, request);
+unsafe fn http_dispatch_hook(client: usize, transport: usize, request: *mut HttpRequest) -> Pair {
+    let send = || HTTP_DISPATCH.original().call(client, transport, request);
     // A plugin's own request isn't news, and its answer is read on the way back
     if let Some(answers) = rest::polling() {
         return rest::listen(answers, send());
@@ -138,12 +94,12 @@ unsafe fn dispatch(client: usize, transport: usize, request: *mut Request) -> Pa
     send()
 }
 
-unsafe fn look(client: usize, r: &mut Request) {
+unsafe fn look(client: usize, r: &mut HttpRequest) {
     let (Some(method), Some(url)) = (METHODS.get(r.method as usize), r.url.as_str(1, 8192)) else { return };
     let has_bytes = matches!(r.body, BYTES | WATCHED_BYTES) && r.bytes.len > 0 && crate::frame::readable(r.bytes.ptr as usize, r.bytes.len);
     let body = has_bytes.then(|| std::slice::from_raw_parts(r.bytes.ptr, r.bytes.len));
     let by_shown = || history_ops::shown_is_behind(client) || crate::discord::only_account().is_some();
-    let Some(new) = outgoing(method, url, body, by_shown).and_then(|v| bytes(&v)) else { return };
+    let Some(new) = outgoing(method, url, body, by_shown).and_then(|v| PhxBytes::new(&v)) else { return };
     // This try's own handle on the body: Phoenix keeps the one it makes later tries from
     r.bytes.release();
     r.bytes = new;
@@ -156,10 +112,10 @@ mod tests {
 
     #[test]
     fn requests_are_read_where_phoenix_keeps_them() {
-        assert_eq!(offset_of!(Request, body), 0x60);
-        assert_eq!(offset_of!(Request, bytes), 0x68);
-        assert_eq!(offset_of!(Request, url), 0x98);
-        assert_eq!(offset_of!(Request, method), 0xd0);
+        assert_eq!(offset_of!(HttpRequest, body), 0x60);
+        assert_eq!(offset_of!(HttpRequest, bytes), 0x68);
+        assert_eq!(offset_of!(HttpRequest, url), 0x98);
+        assert_eq!(offset_of!(HttpRequest, method), 0xd0);
     }
 
     #[test]
@@ -180,7 +136,7 @@ mod tests {
         unsafe extern "C" fn phoenix(_: usize, _: usize, _: usize) {
             core::arch::naked_asm!("lea rax, [rcx + rdx]", "lea rdx, [r8 + 1]", "ret")
         }
-        let as_rust: DispatchFn = unsafe { std::mem::transmute(phoenix as *const ()) };
-        assert_eq!(unsafe { as_rust(3, 4, 8 as *mut Request) }, (7, 9));
+        let as_rust: crate::phx::DispatchFn = unsafe { std::mem::transmute(phoenix as *const ()) };
+        assert_eq!(unsafe { as_rust(3, 4, 8 as *mut HttpRequest) }, (7, 9));
     }
 }

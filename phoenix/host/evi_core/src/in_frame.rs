@@ -28,7 +28,11 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, RegisterWindowMessageW, SetTimer};
 
-use crate::{log, scan::Image};
+use crate::{
+    log,
+    phx::{self, FrameJob, GpuTexture, Window},
+    scan::Image,
+};
 
 // ---- What Evi calls of Phoenix's -------------------------------------------------------------------
 
@@ -46,11 +50,6 @@ pub struct Addrs {
     /// The frame being built, in the Window
     pub scene: usize,
 }
-
-type PaintFn = unsafe extern "C" fn(*mut u8, *const [f32; 4], *const [f32; 4], *const Texture);
-type PushFn = unsafe extern "C" fn(*mut u8, *const c_void, *const JobVt);
-type NewFn = unsafe extern "C" fn(*mut Texture, *mut c_void, i32, i32) -> *mut Texture;
-type D3d11Fn = unsafe extern "C" fn(*const c_void) -> *const [*mut c_void; 2];
 
 static ADDRS: OnceLock<Addrs> = OnceLock::new();
 
@@ -206,6 +205,12 @@ pub fn install(img: &Image) -> Result<(), String> {
     let a = unsafe { find(img)? };
     crate::page_element::install(img);
     log(&format!("pages: can be part of GPUI's frame ({})", said(img, &a)));
+    unsafe {
+        phx::WINDOW_PAINT_GPU_TEXTURE.found(a.paint);
+        phx::WINDOW_PUSH_FRAME_JOB.found(a.push_job);
+        phx::GPU_TEXTURE_NEW.found(a.new);
+        phx::GPU_TEXTURE_DEVICE_OF.found(a.d3d11);
+    }
     let _ = ADDRS.set(a);
     Ok(())
 }
@@ -481,28 +486,7 @@ impl Drop for Canvas {
 
 // ---- GPUI's side: its UI thread, while it builds and draws a frame -------------------------------------
 
-/// GPUI's GpuTexture (0x20 bytes): an `Arc<dyn Any>` of the view, its size and its id
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Texture {
-    /// strong, weak, the view
-    arc: *mut [usize; 3],
-    vtable: usize,
-    w: i32,
-    h: i32,
-    id: u32,
-    kind: u32,
-}
-
-#[repr(C)]
-struct JobVt {
-    drop: usize,
-    size: usize,
-    align: usize,
-    call: unsafe extern "C" fn(*const c_void, *const c_void),
-}
-/// (nothing in the box: size 0, so nothing is freed)
-static JOBS: [JobVt; 2] = [JobVt { drop: 0, size: 0, align: 1, call: job_page }, JobVt { drop: 0, size: 0, align: 1, call: job_over }];
+static JOBS: [FrameJob; 2] = [FrameJob::new(job_page), FrameJob::new(job_over)];
 
 /// The shared texture, opened on GPUI's device
 struct Opened {
@@ -515,7 +499,7 @@ struct Opened {
 struct Kept {
     dev: ID3D11Device,
     texture: ID3D11Texture2D,
-    gpui: Texture,
+    gpui: GpuTexture,
     size: (u32, u32),
     opened: Option<Opened>,
     /// The `Ready` it holds
@@ -534,7 +518,7 @@ thread_local! {
 }
 
 impl Kept {
-    unsafe fn new(dev: &ID3D11Device, size: (u32, u32), make: impl FnOnce(ID3D11ShaderResourceView, (u32, u32)) -> Option<Texture>) -> Result<Kept, String> {
+    unsafe fn new(dev: &ID3D11Device, size: (u32, u32), make: impl FnOnce(ID3D11ShaderResourceView, (u32, u32)) -> Option<GpuTexture>) -> Result<Kept, String> {
         let e = |e: windows::core::Error| format!("no texture on GPUI's device: {e}");
         let bind = D3D11_BIND_FLAG(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0);
         let t = texture(dev, &desc(size, bind, D3D11_RESOURCE_MISC_FLAG(0))).map_err(e)?;
@@ -557,13 +541,8 @@ impl Kept {
 }
 
 /// GPUI's own texture around a view
-unsafe fn gpui_texture(a: &Addrs, view: ID3D11ShaderResourceView, size: (u32, u32)) -> Option<Texture> {
-    let new: NewFn = std::mem::transmute(a.new);
-    let mut t = std::mem::MaybeUninit::<Texture>::zeroed();
-    new(t.as_mut_ptr(), view.into_raw(), size.0 as i32, size.1 as i32);
-    let t = t.assume_init();
-    let good = !t.arc.is_null() && (*t.arc)[0] == 1 && (t.w, t.h) == (size.0 as i32, size.1 as i32) && t.kind == 1 && t.id >> 31 == 1;
-    good.then_some(t)
+unsafe fn gpui_texture(view: ID3D11ShaderResourceView, size: (u32, u32)) -> Option<GpuTexture> {
+    GpuTexture::new(view.into_raw(), size)
 }
 
 impl Drop for Kept {
@@ -603,20 +582,17 @@ unsafe fn put(a: &Addrs, which: Which, window: *mut u8, corner: [f32; 2], size: 
             // Just opened: painted all the same, as the job has it in the texture before the frame
             // is drawn (or nothing). So the texture has to be there, in its size
             if k.as_ref().is_none_or(|k| k.size != size) {
-                *k = DEVICE.with_borrow(|d| d.as_ref().and_then(|d| Kept::new(d, size, |v, s| gpui_texture(a, v, s)).ok()));
+                *k = DEVICE.with_borrow(|d| d.as_ref().and_then(|d| Kept::new(d, size, |v, s| gpui_texture(v, s)).ok()));
             }
             newer |= k.is_some();
         }
         if newer {
-            let push: PushFn = std::mem::transmute(a.push_job);
-            push(window.add(a.registry), std::ptr::without_provenance(1), &JOBS[which as usize]);
+            Window::push_frame_job(window.add(a.registry), &JOBS[which as usize]);
         }
         let Some(k) = k.as_ref() else { return false };
         let on_px = |v: f32| (v * scale).round() / scale;
         let bounds = [on_px(corner[0]), on_px(corner[1]), k.size.0 as f32 / scale, k.size.1 as f32 / scale];
-        let paint: PaintFn = std::mem::transmute(a.paint);
-        paint(window, &bounds, &[0.0; 4], &k.gpui);
-        true
+        Window::paint_gpu_texture(window, &bounds, &k.gpui)
     })
 }
 
@@ -644,13 +620,10 @@ unsafe fn job(cx: *const c_void, which: Which) {
 }
 
 unsafe fn copy_newest(cx: *const c_void, which: Which) {
-    let Some(a) = ADDRS.get().filter(|_| on()) else { return };
-    let d3d11: D3d11Fn = std::mem::transmute(a.d3d11);
-    let both = d3d11(cx);
-    if both.is_null() {
-        return off("Phoenix doesn't draw with Direct3D 11");
+    if !on() {
+        return;
     }
-    let [dev, ctx] = *both;
+    let Some([dev, ctx]) = GpuTexture::device_of(cx) else { return off("Phoenix doesn't draw with Direct3D 11") };
     let (Some(dev), Some(ctx)) = (ID3D11Device::from_raw_borrowed(&dev), ID3D11DeviceContext::from_raw_borrowed(&ctx)) else { return off("no device") };
     // (each says itself what it is, before anything is asked of it)
     if dev.cast::<ID3D11Device>().is_err() || ctx.cast::<ID3D11DeviceContext>().is_err() {
@@ -674,7 +647,7 @@ unsafe fn copy_newest(cx: *const c_void, which: Which) {
             k.blank(ctx);
         }
         if let Some(ready) = ready {
-            match bring(k, dev, ctx, ready, |v, s| gpui_texture(a, v, s)) {
+            match bring(k, dev, ctx, ready, |v, s| gpui_texture(v, s)) {
                 Ok(true) => ask(),
                 Ok(false) => {}
                 Err(e) => off(&e),
@@ -705,7 +678,7 @@ fn said_open(page: &str, there: bool, waited: Duration) {
 /// Copies the newest page into the lasting texture, made or made again where it has to be. Whether
 /// another frame is needed: for a new texture, which only the next one can paint, or a page that
 /// was just being drawn
-unsafe fn bring(kept: &mut Option<Kept>, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, ready: Ready, make: impl FnOnce(ID3D11ShaderResourceView, (u32, u32)) -> Option<Texture>) -> Result<bool, String> {
+unsafe fn bring(kept: &mut Option<Kept>, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, ready: Ready, make: impl FnOnce(ID3D11ShaderResourceView, (u32, u32)) -> Option<GpuTexture>) -> Result<bool, String> {
     let mut again = false;
     if kept.as_ref().is_none_or(|k| k.dev != *dev || k.size != ready.size) {
         *kept = Some(Kept::new(dev, ready.size, make)?);
@@ -811,7 +784,7 @@ mod tests {
             let ctx = gpui.GetImmediateContext().unwrap();
             let make = |view: ID3D11ShaderResourceView, size: (u32, u32)| {
                 let arc = Box::into_raw(Box::new([1usize, 1, view.into_raw() as usize]));
-                Some(Texture { arc, vtable: 0, w: size.0 as i32, h: size.1 as i32, id: 1 << 31, kind: 1 })
+                Some(GpuTexture { arc, vtable: 0, w: size.0 as i32, h: size.1 as i32, id: 1 << 31, kind: 1 })
             };
             let mut kept = None;
             let mut canvas = Canvas::new(&evi, (64, 40), Which::Page).unwrap();

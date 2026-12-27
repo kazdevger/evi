@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::cover::Kind;
-use crate::native_rows::{self, lists::Arena};
+use crate::native_rows::{self, lists::push_cover};
+use crate::phx::{AnyElement, Div, DIV_CHILDREN_OPTION_ANY, DIV_INTO_ANIMATED, DIV_INTO_ANY, STATEFUL_DIV_INTO_ANY};
+use std::ffi::c_void;
 
 static READY: AtomicBool = AtomicBool::new(false);
 /// Everything on the screen was made with its box. On a Phoenix that has to be searched, frames can
@@ -17,12 +19,6 @@ static PLANTED: AtomicBool = AtomicBool::new(false);
 /// The viewer's boxes need an id, as the others have their channel's
 const NO_CHANNEL: u64 = 1;
 
-/// Where a row, a bubble's line, the viewer's sender and its thumbnails become elements: `(out, div)`
-const ROW_ANY: usize = 0x0cff_cad0;
-const BUBBLE_ANY: usize = 0x0b61_2f00;
-const AUTHOR_ANY: usize = 0x0cff_dc80;
-/// Where a header, a call and the viewer's picture get a child: `(out, div, child)`
-const HEADER_CHILD: usize = 0x0b1e_50f0;
 /// Where their builders keep the channel's id. A header's is an `Option`: 1 before it when there's one
 const ROW_CHANNEL: usize = 0x015a_dc69;
 const BUBBLE_CHANNEL: usize = 0x026b_6e6f;
@@ -35,13 +31,13 @@ pub(super) fn group() -> Group {
         name: "native_stream_entries",
         active: &READY,
         sites: vec![
-            Site::with(0x015b_2947, ROW_ANY, row as *const (), &[Extra::Value(Arg::R8, ROW_CHANNEL)]),
-            Site::with(0x026b_8365, BUBBLE_ANY, bubble as *const (), &[Extra::Value(Arg::R8, BUBBLE_CHANNEL)]),
-            Site::with(0x0677_e0a2, HEADER_CHILD, header as *const (), &[Extra::Address(Arg::R9, HEADER_SOME)]),
-            Site::with(0x047f_b80b, HEADER_CHILD, call as *const (), &[Extra::Value(Arg::R9, CALL_CHANNEL)]),
-            Site::new(0x0548_ba60, HEADER_CHILD, picture as *const ()),
-            Site::new(0x0548_3f7d, AUTHOR_ANY, viewer_part as *const ()),
-            Site::new(0x0549_04a3, AUTHOR_ANY, viewer_part as *const ()),
+            Site::with(0x015b_2947, STATEFUL_DIV_INTO_ANY.was, stateful_div_into_any_dm_row_hook as *const (), &[Extra::Value(Arg::R8, ROW_CHANNEL)]),
+            Site::with(0x026b_8365, DIV_INTO_ANIMATED.was, div_into_animated_bubble_hook as *const (), &[Extra::Value(Arg::R8, BUBBLE_CHANNEL)]),
+            Site::with(0x0677_e0a2, DIV_CHILDREN_OPTION_ANY.was, div_children_option_any_header_hook as *const (), &[Extra::Address(Arg::R9, HEADER_SOME)]),
+            Site::with(0x047f_b80b, DIV_CHILDREN_OPTION_ANY.was, div_children_option_any_call_hook as *const (), &[Extra::Value(Arg::R9, CALL_CHANNEL)]),
+            Site::new(0x0548_ba60, DIV_CHILDREN_OPTION_ANY.was, div_children_option_any_picture_hook as *const ()),
+            Site::new(0x0548_3f7d, DIV_INTO_ANY.was, div_into_any_viewer_hook as *const ()),
+            Site::new(0x0549_04a3, DIV_INTO_ANY.was, div_into_any_viewer_hook as *const ()),
         ],
         hook: None,
         uses: &[],
@@ -116,7 +112,7 @@ pub(crate) fn fail(why: &str) {
 }
 
 /// Release builds abort on a panic, so nothing on this way may
-unsafe fn plant(div: *mut u8, channel: u64, kind: Kind) {
+unsafe fn plant(div: *mut Div, channel: u64, kind: Kind) {
     if !READY.load(Ordering::Acquire) || !native_rows::owns(evi_plugin::Place::DmList) {
         return;
     }
@@ -133,56 +129,47 @@ unsafe fn plant(div: *mut u8, channel: u64, kind: Kind) {
     }
     match crate::frame::box_colour(channel, kind).filter(|_| !div.is_null() && channel != 0) {
         Some(colour) => {
-            Arena::get().cover_box(div, colour);
+            push_cover(&mut *div, colour);
             PLANTED.store(true, Ordering::Relaxed);
         }
         None => fail("something Evi covers got no box"),
     }
 }
 
-type Any = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
-type Child = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
-
-unsafe extern "C" fn call(out: *mut u8, div: *mut u8, child: *mut u8, channel: u64) -> *mut u8 {
-    let add: Child = std::mem::transmute(at(HEADER_CHILD));
-    let done = add(out, div, child);
+unsafe extern "C" fn div_children_option_any_call_hook(out: *mut Div, div: *mut Div, child: *mut AnyElement, channel: u64) -> *mut Div {
+    let done = DIV_CHILDREN_OPTION_ANY.get()(out, div, child);
     plant(out, channel, Kind::Call);
     done
 }
 
-unsafe extern "C" fn picture(out: *mut u8, div: *mut u8, child: *mut u8) -> *mut u8 {
-    let add: Child = std::mem::transmute(at(HEADER_CHILD));
-    let done = add(out, div, child);
+unsafe extern "C" fn div_children_option_any_picture_hook(out: *mut Div, div: *mut Div, child: *mut AnyElement) -> *mut Div {
+    let done = DIV_CHILDREN_OPTION_ANY.get()(out, div, child);
     plant(out, NO_CHANNEL, Kind::Viewer);
     done
 }
 
-unsafe extern "C" fn viewer_part(out: *mut u8, div: *mut u8) -> *mut u8 {
-    let any: Any = std::mem::transmute(at(AUTHOR_ANY));
+unsafe extern "C" fn div_into_any_viewer_hook(out: *mut AnyElement, div: *mut Div) -> *mut AnyElement {
     plant(div, NO_CHANNEL, Kind::Viewer);
-    any(out, div)
+    DIV_INTO_ANY.get()(out, div)
 }
 
 /// `channel`: 1 and its id, for a header of a chat
-unsafe extern "C" fn header(out: *mut u8, div: *mut u8, child: *mut u8, channel: *const [u64; 2]) -> *mut u8 {
-    let add: Child = std::mem::transmute(at(HEADER_CHILD));
+unsafe extern "C" fn div_children_option_any_header_hook(out: *mut Div, div: *mut Div, child: *mut AnyElement, channel: *const [u64; 2]) -> *mut Div {
     // The builder's frame is still its own: this stands in for a call it makes
     let [some, id] = if channel.is_null() { [0; 2] } else { channel.read_unaligned() };
-    let done = add(out, div, child);
+    let done = DIV_CHILDREN_OPTION_ANY.get()(out, div, child);
     if some as u32 == 1 && id != 0 {
         plant(out, id, Kind::Header);
     }
     done
 }
 
-unsafe extern "C" fn row(out: *mut u8, div: *mut u8, channel: u64) -> *mut u8 {
-    let any: Any = std::mem::transmute(at(ROW_ANY));
+unsafe extern "C" fn stateful_div_into_any_dm_row_hook(out: *mut AnyElement, div: *mut Div, channel: u64) -> *mut AnyElement {
     plant(div, channel, Kind::Row);
-    any(out, div)
+    STATEFUL_DIV_INTO_ANY.get()(out, div)
 }
 
-unsafe extern "C" fn bubble(out: *mut u8, div: *mut u8, channel: u64) -> *mut u8 {
-    let any: Any = std::mem::transmute(at(BUBBLE_ANY));
+unsafe extern "C" fn div_into_animated_bubble_hook(out: *mut c_void, div: *mut Div, channel: u64) -> *mut c_void {
     plant(div, channel, Kind::Bubble);
-    any(out, div)
+    DIV_INTO_ANIMATED.get()(out, div)
 }

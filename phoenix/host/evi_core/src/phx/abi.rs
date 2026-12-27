@@ -1,9 +1,10 @@
-//! Shared Phoenix / GPUI ABI helpers: SmolStr/SharedString, Rust String,
+//! Shared Phoenix / GPUI ABI helpers: reading and writing SmolStr/SharedString,
 //! Phoenix-allocated Rc<dyn Fn> owners, capped string interning, and HSLA.
+use super::{PhxMemory, SharedString};
 use std::{
     mem::{align_of, size_of},
     panic::{catch_unwind, AssertUnwindSafe},
-    ptr::{self, NonNull},
+    ptr,
     sync::Mutex,
 };
 
@@ -85,7 +86,7 @@ pub(crate) unsafe fn write_smol(
     }
     if use_native && crate::native_ui::menu::available() {
         ptr::write_bytes(out, 0, 24);
-        crate::native_ui::menu::smol(out, s);
+        SharedString::write(out, s);
         return true;
     }
     let Some(static_s) = intern(s) else { return false };
@@ -108,44 +109,6 @@ pub(crate) fn intern_capped(store: &Mutex<Vec<&'static str>>, cap: usize, s: &st
     let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
     g.push(leaked);
     Some(leaked)
-}
-
-/// Phoenix's Rust `String` layout (`cap`, `ptr`, `len`) on Windows x64.
-#[repr(C)]
-pub(crate) struct PhxString {
-    pub cap: usize,
-    pub ptr: *const u8,
-    pub len: usize,
-}
-
-impl PhxString {
-    pub(crate) unsafe fn as_str(&self, min_len: usize, max_len: usize) -> Option<&str> {
-        if self.ptr.is_null()
-            || !(min_len..=max_len).contains(&self.len)
-            || self.len > self.cap
-            || self.cap > isize::MAX as usize
-            || (self.len > 0 && !crate::frame::readable(self.ptr as usize, self.len))
-        {
-            return None;
-        }
-        std::str::from_utf8(std::slice::from_raw_parts(self.ptr, self.len)).ok()
-    }
-
-    /// Allocates a genuine Phoenix-owned Rust `String` (`align = 1`) via Phoenix's allocator.
-    pub(crate) unsafe fn clone_to_phoenix(s: &str) -> Option<Self> {
-        if s.is_empty() {
-            return Some(Self { cap: 0, ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 });
-        }
-        if !crate::native_ui::menu::available() {
-            return None;
-        }
-        let ptr = crate::native_ui::menu::allocate_aligned(s.len(), 1);
-        if ptr.is_null() {
-            return None;
-        }
-        ptr::copy_nonoverlapping(s.as_ptr(), ptr, s.len());
-        Some(Self { cap: s.len(), ptr, len: s.len() })
-    }
 }
 
 /// Rust `dyn Fn` vtable: `[drop_in_place, size, align, call_once, call_mut, call]`.
@@ -186,7 +149,7 @@ impl<T> OwnedRc<T> {
         if !crate::native_ui::menu::available() {
             return None;
         }
-        let owner = crate::native_ui::menu::allocate(size_of::<RcOwner<T>>()).cast::<RcOwner<T>>();
+        let owner = PhxMemory::alloc(size_of::<RcOwner<T>>(), 8).cast::<RcOwner<T>>();
         if owner.is_null() {
             return None;
         }

@@ -7,17 +7,17 @@
 //! its own native pages, without Discord's page in it. Phoenix never lays out or draws that page.
 //! A page that's drawn in Phoenix's own frame gets Evi's element in that box (page_element.rs).
 
-use crate::{hook, log, scan::Image};
-use retour::GenericDetour;
+use crate::{
+    log,
+    phx::{RetainedDiv, SETTINGS_PAGE_BODY},
+    scan::Image,
+};
 use std::sync::{atomic::{AtomicU8, Ordering}, OnceLock};
 
-type Div = *mut u8;
-type BodyFn = extern "system" fn(body: *const u8, window: usize, cx: usize) -> Div;
-type NewFn = extern "system" fn() -> Div;
-type IdFn = extern "system" fn(Div, *const u8, usize) -> Div;
-type StyleFn = extern "system" fn(Div) -> Div;
+type NewFn = extern "system" fn() -> RetainedDiv;
+type IdFn = extern "system" fn(RetainedDiv, *const u8, usize) -> RetainedDiv;
+type StyleFn = extern "system" fn(RetainedDiv) -> RetainedDiv;
 
-static BODY: OnceLock<GenericDetour<BodyFn>> = OnceLock::new();
 static MAKE: OnceLock<Make> = OnceLock::new();
 /// The page settings' header was last built for (a page id; 0 is none of Evi's)
 static PAGE: AtomicU8 = AtomicU8::new(0);
@@ -46,13 +46,13 @@ pub fn shows(page: u8) {
     PAGE.store(page, Ordering::Release);
 }
 
-extern "system" fn body_hook(body: *const u8, window: usize, cx: usize) -> Div {
+extern "system" fn settings_page_body_hook(body: *const u8, window: usize, cx: usize) -> RetainedDiv {
     let page = PAGE.load(Ordering::Acquire);
     if crate::evi_row(page).is_some() {
         // One Evi draws itself: Phoenix makes the box as for a page of its own, around Evi's element
         if let Some(page) = crate::pages::of_row(crate::evi_row(page)).filter(|p| crate::in_frame::shows(p)) {
             if let Some(ours) = unsafe { crate::page_element::body(body, page) } {
-                return BODY.get().unwrap().call((&ours as *const crate::page_element::Body).cast(), window, cx);
+                return SETTINGS_PAGE_BODY.original().call((&ours as *const crate::page_element::Body).cast(), window, cx);
             }
         }
         if let Some(m) = MAKE.get() {
@@ -61,7 +61,7 @@ extern "system" fn body_hook(body: *const u8, window: usize, cx: usize) -> Div {
             return m.styles.iter().fold(named, |d, style| style(d));
         }
     }
-    BODY.get().unwrap().call(body, window, cx)
+    SETTINGS_PAGE_BODY.original().call(body, window, cx)
 }
 
 /// The function that makes a settings page's body, and what it makes its native pages' box with:
@@ -127,7 +127,7 @@ pub unsafe fn install(img: &Image) -> Result<usize, String> {
         id: std::mem::transmute::<usize, IdFn>(b.id),
         styles: b.styles.iter().map(|&f| std::mem::transmute::<usize, StyleFn>(f)).collect(),
     });
-    hook::install(&BODY, std::mem::transmute::<usize, BodyFn>(b.at), body_hook as BodyFn)?;
+    SETTINGS_PAGE_BODY.install(b.at, settings_page_body_hook)?;
     log(&format!("settings: Evi's rows have pages of their own (page body at {:#x})", b.at - img.base));
     Ok(b.at)
 }

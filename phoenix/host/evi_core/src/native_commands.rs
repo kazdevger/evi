@@ -1,9 +1,13 @@
 //! The built-in command catalogue used by Phoenix's own composer: Phoenix owns
 //! query, sorting, option fields and selection; plugins run asynchronously on submit.
 //! Discovered dynamically via `scan.rs` + `scans.rs` (no hardcoded build RVAs).
-use crate::{log, plugins::services, scan::Image};
+use crate::{
+    log,
+    phx::{COMMANDS_CLASSIFY, COMMANDS_COLLECT, COMMANDS_FIND_TRIGGER},
+    plugins::services,
+    scan::Image,
+};
 use evi_plugin::extensions::commands::{Children, Command, Kind, Outcome, Parameter, Shape};
-use retour::GenericDetour;
 use std::{
     collections::{HashMap, HashSet},
     mem::size_of,
@@ -32,17 +36,11 @@ const EMPTY: usize = 4;
 
 type Descriptor = [usize; 11];
 type Iter = [usize; 2];
-type Collect = unsafe extern "C" fn(*mut usize, *mut Iter) -> *mut usize;
-type Classify = unsafe extern "C" fn(*mut usize, *const u8, u64, *const u8, usize) -> *mut usize;
-type Trigger = unsafe extern "C" fn(*mut usize, *const u8, usize, usize) -> *mut usize;
 
-static COLLECT_HOOK: OnceLock<GenericDetour<Collect>> = OnceLock::new();
-static CLASSIFY_HOOK: OnceLock<GenericDetour<Classify>> = OnceLock::new();
-static TRIGGER_HOOK: OnceLock<GenericDetour<Trigger>> = OnceLock::new();
 static TABLE_INFO: OnceLock<(usize, usize)> = OnceLock::new();
 static SUBMIT_RET: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
-static TEST_ORIGINAL: OnceLock<Classify> = OnceLock::new();
+static TEST_ORIGINAL: OnceLock<crate::phx::CommandsClassifyFn> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicBool = AtomicBool::new(false);
 static SHUT: AtomicBool = AtomicBool::new(false);
@@ -439,7 +437,7 @@ fn finished(line: &str, cursor: usize) -> bool {
     before.len() > selected.command.name.len() + 1 && !opens_a_list(before) && arguments(&selected.command, tail).is_some()
 }
 
-unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, cursor: usize) -> *mut usize {
+unsafe extern "C" fn commands_find_trigger_hook(out: *mut usize, text: *const u8, len: usize, cursor: usize) -> *mut usize {
     if (2..=4096).contains(&len) && !text.is_null() && *text == b'/' {
         if std::str::from_utf8(std::slice::from_raw_parts(text, len)).is_ok_and(|line| finished(line, cursor)) {
             if !SHUT.swap(true, Ordering::Relaxed) {
@@ -449,7 +447,7 @@ unsafe extern "C" fn trigger(out: *mut usize, text: *const u8, len: usize, curso
             return out;
         }
     }
-    TRIGGER_HOOK.get().unwrap().call(out, text, len, cursor)
+    COMMANDS_FIND_TRIGGER.original().call(out, text, len, cursor)
 }
 
 fn apply_outcome(selected: &services::LocalCommand, result: Result<Outcome, String>) {
@@ -539,14 +537,14 @@ unsafe extern "C" fn classify_passthrough(
     if let Some(&orig) = TEST_ORIGINAL.get() {
         return orig(out, client, channel, data, len);
     }
-    CLASSIFY_HOOK.get().unwrap().call(out, client, channel, data, len)
+    COMMANDS_CLASSIFY.original().call(out, client, channel, data, len)
 }
 
 fn after(runs: bool, empties: bool) -> usize {
     if runs && empties { EMPTY } else { LEAVE }
 }
 
-unsafe extern "C" fn classify_submit(
+unsafe extern "C" fn commands_classify_hook(
     out: *mut usize,
     client: *const u8,
     channel: u64,
@@ -575,7 +573,7 @@ unsafe extern "C" fn classify_submit(
 /// Only intercept calls returning to the verified message-submit call site (`SUBMIT_RET`);
 /// other callers (such as composer preview checks) pass straight through.
 #[unsafe(naked)]
-unsafe extern "C" fn classify_entry(
+unsafe extern "C" fn commands_classify_entry(
     _out: *mut usize,
     _client: *const u8,
     _channel: u64,
@@ -588,7 +586,7 @@ unsafe extern "C" fn classify_entry(
         "je {submit}",
         "jmp {pass}",
         ret = sym SUBMIT_RET,
-        submit = sym classify_submit,
+        submit = sym commands_classify_hook,
         pass = sym classify_passthrough,
     );
 }
@@ -658,8 +656,8 @@ fn descriptor(command: &Command, id: usize, options: &[Descriptor]) -> Descripto
     [0, 0, command.name.as_ptr() as usize, command.name.len(), KEY.as_ptr() as usize, KEY.len(), command.description.as_ptr() as usize, command.description.len(), options.as_ptr() as usize, options.len(), (id << 8) | 1]
 }
 
-unsafe extern "C" fn collect(out: *mut usize, iter: *mut Iter) -> *mut usize {
-    let original = COLLECT_HOOK.get().unwrap();
+unsafe extern "C" fn commands_collect_hook(out: *mut usize, iter: *mut Iter) -> *mut usize {
+    let original = COMMANDS_COLLECT.original();
     let Some(&(start, builtins)) = TABLE_INFO.get() else { return original.call(out, iter) };
     let end = start + builtins * size_of::<Descriptor>();
     if iter.is_null() || (*iter)[0] != start || (*iter)[1] != end {
@@ -704,15 +702,15 @@ pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     TABLE_INFO.set((f.table, f.builtins)).map_err(|_| "already installed")?;
     SUBMIT_RET.store(f.submit_site + 5, Ordering::Release);
-    crate::hook::install(&COLLECT_HOOK, std::mem::transmute::<usize, Collect>(f.collect), collect as Collect).map_err(|e| format!("collect {e}"))?;
-    if let Err(e) = crate::hook::install(&CLASSIFY_HOOK, std::mem::transmute::<usize, Classify>(f.classify), classify_entry as Classify) {
-        let _ = COLLECT_HOOK.get().unwrap().disable();
+    COMMANDS_COLLECT.install(f.collect, commands_collect_hook).map_err(|e| format!("collect {e}"))?;
+    if let Err(e) = COMMANDS_CLASSIFY.install(f.classify, commands_classify_entry) {
+        let _ = COMMANDS_COLLECT.original().disable();
         return Err(format!("classify {e}"));
     }
     EMPTIES.store(f.empties, Ordering::Release);
     READY.store(true, Ordering::Release);
     let shuts = match f.trigger {
-        Some(at) => crate::hook::install(&TRIGGER_HOOK, std::mem::transmute::<usize, Trigger>(at), trigger as Trigger),
+        Some(at) => COMMANDS_FIND_TRIGGER.install(at, commands_find_trigger_hook),
         None => Err("not found".into()),
     };
     if let Err(e) = shuts {
@@ -991,7 +989,7 @@ mod tests {
         let _ = TEST_ORIGINAL.set(ordinary);
         let submit = |line: &str| {
             let mut result = [0usize, 42];
-            unsafe { classify_submit(result.as_mut_ptr(), std::ptr::null(), 0, line.as_ptr(), line.len()); }
+            unsafe { commands_classify_hook(result.as_mut_ptr(), std::ptr::null(), 0, line.as_ptr(), line.len()); }
             result
         };
         for line in ["text", "see /sample", "//sample", "/sam", "/sample2", "/shrug"] {

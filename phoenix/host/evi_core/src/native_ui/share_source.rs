@@ -1,8 +1,8 @@
 //! What a Go Live stream is asked to show, seen by the one function that looks the source up as a
 //! stream starts or changes to another source (state-core `go_live.rs`).
 use super::*;
+use crate::phx::GO_LIVE_FIND_SOURCE;
 use evi_plugin::extensions::cover::Sharing;
-use retour::GenericDetour;
 
 /// `cmp byte [rdx],1; jne ..; mov r14,[rdx+8]; mov rbx,[rdx+0x10]`: the source is a game's process
 /// (its id at +4) or, tagged 1, a str (pointer at +8, length at +0x10)
@@ -10,9 +10,6 @@ const SOURCE: &str = "80 3a 01 75 ?? 4c 8b 72 08 48 8b 5a 10";
 const SOURCE_AT: usize = 0x1e;
 /// The function compares the id's start with this: the bytes above alone could be another's
 const PICKED: &[u8] = b"prepicked:";
-
-type LookUp = unsafe extern "win64" fn(*mut u8, *const u8, u32, *const u8, usize, *const u8, u32, u32) -> *mut u8;
-static HOOK: OnceLock<GenericDetour<LookUp>> = OnceLock::new();
 
 pub(crate) fn find(img: &Image) -> Result<usize, String> {
     match img.find_text_hex(SOURCE)[..] {
@@ -34,12 +31,12 @@ fn loads(img: &Image, f: usize, text: &[u8]) -> bool {
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, LookUp>(find(img)?), look_up as LookUp)
+    GO_LIVE_FIND_SOURCE.install(find(img)?, go_live_find_source_hook)
 }
 
-unsafe extern "win64" fn look_up(out: *mut u8, source: *const u8, a: u32, b: *const u8, c: usize, d: *const u8, e: u32, f: u32) -> *mut u8 {
+unsafe extern "win64" fn go_live_find_source_hook(out: *mut u8, source: *const u8, a: u32, b: *const u8, c: usize, d: *const u8, e: u32, f: u32) -> *mut u8 {
     let _ = std::panic::catch_unwind(|| crate::cover::starting(shown(source)));
-    HOOK.get().unwrap().call(out, source, a, b, c, d, e, f)
+    GO_LIVE_FIND_SOURCE.original().call(out, source, a, b, c, d, e, f)
 }
 
 unsafe fn shown(source: *const u8) -> Sharing {

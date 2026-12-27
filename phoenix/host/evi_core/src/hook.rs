@@ -10,10 +10,34 @@ use retour::{Function, GenericDetour, HookableWith, RawDetour};
 
 /// Puts `hook` in front of `target`, with the original in `slot` before the first call can come.
 /// Failing leaves Phoenix as it was, but `slot` may be filled: it doesn't say the hook is on.
-pub(crate) unsafe fn install<F: Function + HookableWith<F>>(slot: &OnceLock<GenericDetour<F>>, target: F, hook: F) -> Result<(), String> {
+unsafe fn install<F: Function + HookableWith<F>>(slot: &OnceLock<GenericDetour<F>>, target: F, hook: F) -> Result<(), String> {
     let detour = GenericDetour::new(target, hook).map_err(|e| format!("hook: {e}"))?;
     slot.set(detour).map_err(|_| "hook: already in")?;
     slot.get().ok_or("hook: not kept")?.enable().map_err(|e| format!("hook: {e}"))
+}
+
+/// A function of Phoenix's that one of Evi's stands in front of
+pub(crate) struct Detour<F: Function>(OnceLock<GenericDetour<F>>);
+
+impl<F: Function> Detour<F> {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// `address` has to be the function `F` describes
+    pub(crate) unsafe fn install(&self, address: usize, hook: F) -> Result<(), String> {
+        install(&self.0, F::from_ptr(address as *const ()), hook)
+    }
+
+    /// For `hook` itself, which only runs with it there
+    pub(crate) fn original(&self) -> &GenericDetour<F> {
+        self.0.get().unwrap()
+    }
+
+    /// It was put in: it may have failed to go on
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
 }
 
 /// The same for a stub in machine code, which finds the original in `original`. Stays for good.
@@ -76,7 +100,7 @@ mod tests {
         for p in files {
             for (i, l) in std::fs::read_to_string(&p).unwrap().lines().enumerate() {
                 let slot = l.contains(".get()");
-                assert!(!l.contains(".enable()") || slot, "{}:{}: use hook::install", p.display(), i + 1);
+                assert!(!l.contains(".enable()") || slot, "{}:{}: use hook::Detour", p.display(), i + 1);
                 assert!(!(l.contains("static mut") && l.contains("Detour")), "{}:{}: a hook's slot is a OnceLock", p.display(), i + 1);
             }
         }

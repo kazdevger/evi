@@ -42,10 +42,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use retour::GenericDetour;
 use serde_json::{json, Value};
 
 use crate::log;
+use crate::phx::{ReadAnswerFn, ANSWERS_READ_BADGES, ANSWERS_READ_PROFILE, BADGES_SETTINGS_LIST, BADGES_WRITE_PATH};
 use crate::scan::Image;
 
 mod seeds;
@@ -82,9 +82,6 @@ pub(crate) fn instead(json: *const u8, len: usize, change: impl FnOnce() -> Opti
 }
 
 static STARTED: AtomicU64 = AtomicU64::new(0);
-
-type ReadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-static HOOK: OnceLock<GenericDetour<ReadFn>> = OnceLock::new();
 
 const NEEDLE: &[u8] = b"struct UserProfile with ";
 /// A check at least this often, in case evi.rest's event stream is down
@@ -320,9 +317,9 @@ unsafe fn profile_text(json: *const u8, len: usize) -> Option<(*const u8, usize)
     Some(keep(new))
 }
 
-unsafe extern "C" fn read_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
+unsafe extern "C" fn answers_read_profile_hook(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
     let (json, len) = instead(json, len, || profile_text(json, len));
-    HOOK.get().unwrap().call(out, json, len)
+    ANSWERS_READ_PROFILE.original().call(out, json, len)
 }
 
 /// How this Phoenix reads its answers' JSON
@@ -404,7 +401,7 @@ unsafe fn install_profiles(img: &Image, way: &Way) -> Result<(), String> {
     match way {
         Way::Readers(f) => {
             let _ = PROFILE_HEAD.set((*f, std::ptr::read(*f as *const [u8; 0x20])));
-            crate::hook::install(&HOOK, std::mem::transmute::<usize, ReadFn>(*f), read_hook)?;
+            ANSWERS_READ_PROFILE.install(*f, answers_read_profile_hook)?;
         }
         Way::Seeds(s) => s.install(Kind::Profile)?,
     }
@@ -419,8 +416,6 @@ pub fn offsets(img: &Image, at: &[usize]) -> String {
 
 // ---- Saving the directory's order and hidden badges
 
-type ListFn = unsafe extern "C" fn(*mut c_void, *const u32, *const u32) -> *mut c_void;
-static LIST_HOOK: OnceLock<GenericDetour<ListFn>> = OnceLock::new();
 /// Where the "display_order" and "hidden_badges" calls return to
 static ORDER_RET: AtomicUsize = AtomicUsize::new(0);
 static HIDDEN_RET: AtomicUsize = AtomicUsize::new(0);
@@ -502,8 +497,8 @@ fn send_soon() {
     });
 }
 
-unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const u32, ret: usize) -> *mut c_void {
-    let orig = LIST_HOOK.get().unwrap();
+unsafe extern "C" fn badges_settings_list_hook(out: *mut c_void, begin: *const u32, end: *const u32, ret: usize) -> *mut c_void {
+    let orig = BADGES_SETTINGS_LIST.original();
     let which = if ret == ORDER_RET.load(Ordering::Relaxed) {
         Some(false)
     } else if ret == HIDDEN_RET.load(Ordering::Relaxed) {
@@ -535,17 +530,15 @@ unsafe extern "C" fn list_hook(out: *mut c_void, begin: *const u32, end: *const 
 
 /// Passes where the call returns to (the caller's [rsp]) as a 4th argument
 #[unsafe(naked)]
-unsafe extern "C" fn list_entry(_out: *mut c_void, _begin: *const u32, _end: *const u32) -> *mut c_void {
-    core::arch::naked_asm!("mov r9, [rsp]", "jmp {hook}", hook = sym list_hook)
+unsafe extern "C" fn badges_settings_list_entry(_out: *mut c_void, _begin: *const u32, _end: *const u32) -> *mut c_void {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {hook}", hook = sym badges_settings_list_hook)
 }
 
 unsafe fn install_save(img: &Image) -> Result<(), String> {
     let (f, order, hidden) = find_save(img)?;
     ORDER_RET.store(order + 5, Ordering::SeqCst);
     HIDDEN_RET.store(hidden + 5, Ordering::SeqCst);
-    let d = GenericDetour::<ListFn>::new(std::mem::transmute::<usize, ListFn>(f), list_entry).map_err(|e| format!("hook: {e}"))?;
-    let _ = LIST_HOOK.set(d);
-    LIST_HOOK.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
+    BADGES_SETTINGS_LIST.install(f, badges_settings_list_entry)?;
     log(&format!("badges: Phoenix's badge settings lists made at {:#x} (order {:#x}, hidden {:#x})", f - img.base, order - img.base, hidden - img.base));
     Ok(())
 }
@@ -601,10 +594,6 @@ const ME: u64 = 0;
 const NOBODY: u64 = u64::MAX;
 static DIR_ADDED: AtomicUsize = AtomicUsize::new(0);
 static ONE_READ: AtomicUsize = AtomicUsize::new(0);
-
-type PathFn = unsafe extern "C" fn(*mut c_void, usize, u64) -> *mut c_void;
-static PATH_HOOK: OnceLock<GenericDetour<PathFn>> = OnceLock::new();
-static READERS: [OnceLock<GenericDetour<ReadFn>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The first number of Evi's badges: Discord's are small
 const FIRST_ID: u32 = 4_000_000_000;
@@ -807,21 +796,21 @@ unsafe fn directory_text(json: *const u8, len: usize) -> Option<(*const u8, usiz
 
 unsafe fn dir_read(slot: usize, out: *mut c_void, json: *const u8, len: usize) -> *mut c_void {
     let (json, len) = instead(json, len, || directory_text(json, len));
-    READERS[slot].get().unwrap().call(out, json, len)
+    ANSWERS_READ_BADGES[slot].original().call(out, json, len)
 }
 
 macro_rules! reader_hooks {
     ($($name:ident = $slot:expr),*) => {
         $(unsafe extern "C" fn $name(out: *mut c_void, json: *const u8, len: usize) -> *mut c_void { dir_read($slot, out, json, len) })*
-        const READER_HOOKS: [ReadFn; 4] = [$($name),*];
+        const ANSWERS_READ_BADGES_HOOKS: [ReadAnswerFn; 4] = [$($name),*];
     };
 }
 reader_hooks!(dir_read_0 = 0, dir_read_1 = 1, dir_read_2 = 2, dir_read_3 = 3);
 
 /// The path of a badges request: `tag` 1 is someone's (`id`), else yours
-unsafe extern "C" fn path_hook(out: *mut c_void, tag: usize, id: u64) -> *mut c_void {
+unsafe extern "C" fn badges_write_path_hook(out: *mut c_void, tag: usize, id: u64) -> *mut c_void {
     ASKED.store(if tag == 1 { id } else { ME }, Ordering::SeqCst);
-    PATH_HOOK.get().unwrap().call(out, tag, id)
+    BADGES_WRITE_PATH.original().call(out, tag, id)
 }
 
 /// The function writing a badges request's path, from its `/users/{}/badges` pieces
@@ -872,7 +861,7 @@ fn find_readers(img: &Image, profile: usize) -> Result<Vec<usize>, String> {
     }
     match readers.len() {
         0 => Err("no badge readers".into()),
-        n if n > READERS.len() => Err(format!("{n} badge readers")),
+        n if n > ANSWERS_READ_BADGES.len() => Err(format!("{n} badge readers")),
         _ => Ok(readers),
     }
 }
@@ -915,11 +904,11 @@ fn reader_shape(img: &Image, profile: usize) -> Result<impl Fn(usize) -> bool + 
 unsafe fn install_directory(img: &Image, way: &Way) -> Result<(), String> {
     let readers = way.badges(img)?;
     let path = find_path(img)?;
-    crate::hook::install(&PATH_HOOK, std::mem::transmute::<usize, PathFn>(path), path_hook).map_err(|e| format!("path {e}"))?;
+    BADGES_WRITE_PATH.install(path, badges_write_path_hook).map_err(|e| format!("path {e}"))?;
     match way {
         Way::Readers(_) => {
             for (i, &r) in readers.iter().enumerate() {
-                crate::hook::install(&READERS[i], std::mem::transmute::<usize, ReadFn>(r), READER_HOOKS[i]).map_err(|e| format!("reader {e}"))?;
+                ANSWERS_READ_BADGES[i].install(r, ANSWERS_READ_BADGES_HOOKS[i]).map_err(|e| format!("reader {e}"))?;
             }
         }
         Way::Seeds(s) => s.install(Kind::Badges)?,

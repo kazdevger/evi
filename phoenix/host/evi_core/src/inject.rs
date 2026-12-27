@@ -13,22 +13,16 @@
 //! must load the channel from its second argument and reach its semaphore (`mov rdi,[rdx]; lea
 //! rbx,[rdi+0x1c0]`). Anything else and Evi sends nothing.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::Instant;
 
-use retour::GenericDetour;
-
 use crate::log;
+use crate::phx::{PhxString, GATEWAY_SEND_EVENT, PHX_STRING_CLONE};
 use crate::scan::Image;
 
 const EVENT: usize = 0x78;
 const DISPATCH: u64 = 7;
-
-type SendFn = unsafe extern "C" fn(*mut u8, *const usize, *const u8) -> *mut u8;
-static SEND: OnceLock<GenericDetour<SendFn>> = OnceLock::new();
-type CloneFn = unsafe extern "win64" fn(*mut [usize; 3], *const [usize; 3]) -> *mut [usize; 3];
-static CLONE: AtomicUsize = AtomicUsize::new(0);
 
 /// A client's event channel
 struct Chan {
@@ -87,9 +81,8 @@ pub fn find(img: &Image) -> Result<usize, String> {
 
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let send = find(img)?;
-    let clone = crate::gateway::string_clone(img)?;
-    CLONE.store(clone, Ordering::Relaxed);
-    crate::hook::install(&SEND, std::mem::transmute::<usize, SendFn>(send), send_hook as SendFn)?;
+    PHX_STRING_CLONE.found(crate::gateway::string_clone(img)?);
+    GATEWAY_SEND_EVENT.install(send, gateway_send_event_hook)?;
     log(&format!("inject: Phoenix's gateway events go through {:#x}; Evi can send its own", send - img.base));
     Ok(())
 }
@@ -106,7 +99,7 @@ unsafe fn name_of(ev: *const u8) -> String {
     String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned()
 }
 
-unsafe extern "C" fn send_hook(out: *mut u8, holder: *const usize, ev: *const u8) -> *mut u8 {
+unsafe extern "C" fn gateway_send_event_hook(out: *mut u8, holder: *const usize, ev: *const u8) -> *mut u8 {
     if !holder.is_null() && !ev.is_null() && rd::<u64>(ev, 0) == DISPATCH {
         let arc = *holder;
         let name = name_of(ev);
@@ -142,19 +135,15 @@ unsafe extern "C" fn send_hook(out: *mut u8, holder: *const usize, ev: *const u8
             }
         }
     }
-    SEND.get().unwrap().call(out, holder, ev)
+    GATEWAY_SEND_EVENT.original().call(out, holder, ev)
 }
 
 /// A copy of `s` in Phoenix's own allocator: (cap, ptr, len), cap == len
 unsafe fn phoenix_string(s: &str) -> Option<[usize; 3]> {
-    let f = CLONE.load(Ordering::Relaxed);
-    if f == 0 || s.is_empty() {
+    if s.is_empty() {
         return None;
     }
-    let from = [s.len(), s.as_ptr() as usize, s.len()];
-    let mut out = [0usize; 3];
-    std::mem::transmute::<usize, CloneFn>(f)(&mut out, &from);
-    (out[1] != 0 && out[2] == s.len() && out[0] == s.len()).then_some(out)
+    PhxString::clone(s.as_bytes()).filter(|out| out[0] == s.len())
 }
 
 /// Whether Evi can send events (the send was found and a client's channel is ready)
@@ -165,7 +154,9 @@ pub fn ready() -> bool {
 /// Phoenix gets the dispatch `name` with `d` (JSON), for `user`'s account (or the one events came
 /// through last), as if Discord had sent it
 pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
-    let Some(send) = SEND.get() else { return Err("this Phoenix can't take Evi's events".into()) };
+    if !GATEWAY_SEND_EVENT.is_set() {
+        return Err("this Phoenix can't take Evi's events".into());
+    }
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
         return Err(format!("{name:?} isn't an event name"));
     }
@@ -193,7 +184,7 @@ pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     let mut sent = 0;
     let mut last = Ok(());
     for arc in arcs {
-        match send_one(send, arc, user, name, d) {
+        match send_one(arc, user, name, d) {
             Ok(()) => sent += 1,
             Err(e) => last = Err(e),
         }
@@ -205,7 +196,7 @@ pub fn dispatch(user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     }
 }
 
-fn send_one(send: &GenericDetour<SendFn>, arc: usize, user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
+fn send_one(arc: usize, user: Option<&str>, name: &str, d: &str) -> Result<(), String> {
     unsafe {
         let n = phoenix_string(name).ok_or("no memory for the event")?;
         let p = phoenix_string(d).ok_or("no memory for the event")?;
@@ -227,7 +218,7 @@ fn send_one(send: &GenericDetour<SendFn>, arc: usize, user: Option<&str>, name: 
         }
         let mut out = [0u8; EVENT];
         let holder = arc;
-        send.call(out.as_mut_ptr(), &holder, ev.as_ptr());
+        GATEWAY_SEND_EVENT.original().call(out.as_mut_ptr(), &holder, ev.as_ptr());
         if rd::<u64>(out.as_ptr(), 0) != u64::MAX {
             // The client is gone: the event came back (its strings are left; a few bytes)
             if let Ok(mut g) = CHANS.lock() {

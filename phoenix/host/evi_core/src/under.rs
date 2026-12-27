@@ -17,20 +17,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use retour::GenericDetour;
-
 use crate::log;
+use crate::phx::DM_LIST_SUBTITLE;
 use crate::scan::Image;
 
 const MEMBERS: &[u8] = b"{members, plural, =0 {No Members}";
 const SYSTEM: &[u8] = b"SYSTEM_DM_CHANGELOG_STATUS";
-
-/// (out, is a group, member count, system DM kind) -> out
-type LineFn = unsafe extern "win64" fn(*mut u8, usize, usize, usize) -> *mut u8;
-static LINE: OnceLock<GenericDetour<LineFn>> = OnceLock::new();
 
 thread_local! {
     /// The row being built on this thread: its model
@@ -73,9 +68,7 @@ pub unsafe fn install(img: &Image) -> Result<(), String> {
     );
     let [line, row] = found[..] else { return Err(err) };
     crate::trace::on_entry(img, row, 0, row_entry)?;
-    let d = GenericDetour::<LineFn>::new(std::mem::transmute::<usize, LineFn>(line), line_hook).map_err(|e| format!("hook: {e}"))?;
-    let _ = LINE.set(d);
-    LINE.get().ok_or("hook: not kept")?.enable().map_err(|e| e.to_string())?;
+    DM_LIST_SUBTITLE.install(line, dm_list_subtitle_hook)?;
     log(&format!("under names: the DM list's line at {:#x} (rows {:#x})", line - img.base, row - img.base));
     Ok(())
 }
@@ -87,15 +80,15 @@ unsafe extern "win64" fn row_entry(_: u32, _: usize, _: usize, regs: *const usiz
     }
 }
 
-unsafe extern "win64" fn line_hook(out: *mut u8, group: usize, count: usize, kind: usize) -> *mut u8 {
-    let orig = LINE.get().unwrap();
+unsafe extern "win64" fn dm_list_subtitle_hook(out: *mut u8, group: usize, count: usize, kind: usize) -> *mut u8 {
+    let orig = DM_LIST_SUBTITLE.original();
     let r = orig.call(out, group, count, kind);
     let model = ROW.with(|r| r.replace(0));
     if out.is_null() || *out != 0xff || group & 0xff != 0 || model == 0 {
         return r;
     }
     if let Ok(Some(text)) = std::panic::catch_unwind(|| crate::cost::ui(crate::cost::Group::Lines, || line_for(model))) {
-        if !crate::gpui_abi::write_smol(out, &text, true, |s| crate::gpui_abi::intern_capped(&INTERNED, 512, s, false)) {
+        if !crate::phx::abi::write_smol(out, &text, true, |s| crate::phx::abi::intern_capped(&INTERNED, 512, s, false)) {
             return r;
         }
         if !WORKS.swap(true, Ordering::Relaxed) {
@@ -162,7 +155,7 @@ unsafe fn line_for(model: usize) -> Option<String> {
     // at +0x15adc65. Not checked with `readable`, as this runs for every row of every frame.
     let mut fast_user = None;
     if crate::native_ui::sidebar::available() {
-        let channel = crate::gpui_abi::rd::<u64>(model as *const u8, crate::native_ui::offset(0x015a_dc65, 0x58) as usize);
+        let channel = crate::phx::abi::rd::<u64>(model as *const u8, crate::native_ui::offset(0x015a_dc65, 0x58) as usize);
         if let Some(name) = crate::native_ui::sidebar::label(channel) {
             return Some(name);
         }

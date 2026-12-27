@@ -2,15 +2,11 @@
 //! self_mute, self_deaf, self_video, flags, preferred_region}`) as Phoenix serializes it to send.
 //! Found by its field names: one function names both `self_mute` and `preferred_region`. Read only.
 use super::*;
-use retour::GenericDetour;
+use crate::phx::GATEWAY_SERIALIZE_VOICE_STATE;
 use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
 };
-
-/// `(&VoiceStateUpdate, &mut Serializer) -> error or null`
-type SerializeFn = unsafe extern "C" fn(*const u8, *mut c_void) -> *mut c_void;
-static HOOK: OnceLock<GenericDetour<SerializeFn>> = OnceLock::new();
 
 /// `channel_id: Option<Id>` in the payload: its tag, then the id
 const CHANNEL: usize = 0x10;
@@ -42,17 +38,17 @@ fn channel_at(img: &Image, f: usize) -> bool {
 }
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, SerializeFn>(find(img)?), serialize as SerializeFn)?;
+    GATEWAY_SERIALIZE_VOICE_STATE.install(find(img)?, gateway_serialize_voice_state_hook)?;
     crate::stores::hears_voice_asks();
     Ok(())
 }
 
-unsafe extern "C" fn serialize(payload: *const u8, out: *mut c_void) -> *mut c_void {
+unsafe extern "C" fn gateway_serialize_voice_state_hook(payload: *const u8, out: *mut c_void) -> *mut c_void {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !payload.is_null() {
             let (tag, id) = payload.add(CHANNEL).cast::<(u64, u64)>().read();
             crate::stores::voice_asks((tag == 1).then_some(id));
         }
     }));
-    HOOK.get().unwrap().call(payload, out)
+    GATEWAY_SERIALIZE_VOICE_STATE.original().call(payload, out)
 }

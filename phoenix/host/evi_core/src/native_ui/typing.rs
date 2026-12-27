@@ -8,18 +8,13 @@
 //!
 //! Found by the source locations it uses, not by address (scans.rs), so it survives Phoenix updates.
 use super::*;
-use retour::GenericDetour;
+use crate::phx::TYPING_NOTE;
 use std::collections::{HashMap, HashSet};
-
-/// `(client: &Client, kind, channel, draft ptr, draft len, bool)`. Two stack slots more than it
-/// takes are passed along, so an argument added by a Phoenix update still arrives.
-type NoteTypingFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize);
 
 /// `mov r14,r9; mov rdi,r8; mov r15d,edx; mov rsi,rcx`: takes the four register arguments as they are
 /// above. Not a function returning a value through a pointer, which couldn't be skipped.
 const TAKES_ARGUMENTS: [u8; 12] = [0x4d, 0x89, 0xce, 0x4c, 0x89, 0xc7, 0x41, 0x89, 0xd7, 0x48, 0x89, 0xce];
 
-static HOOK: OnceLock<GenericDetour<NoteTypingFn>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 /// Said once each time it starts hiding, not on every key
 static HIDING: AtomicBool = AtomicBool::new(false);
@@ -73,12 +68,12 @@ pub(crate) fn find(img: &Image) -> Result<usize, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, NoteTypingFn>(f), note_typing as NoteTypingFn).map_err(|e| format!("typing {e}"))?;
+    TYPING_NOTE.install(f, typing_note_hook).map_err(|e| format!("typing {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }
 
-unsafe extern "C" fn note_typing(client: usize, kind: usize, channel: usize, draft: usize, len: usize, flag: usize, x: usize, y: usize) {
+unsafe extern "C" fn typing_note_hook(client: usize, kind: usize, channel: usize, draft: usize, len: usize, flag: usize, x: usize, y: usize) {
     let hide = std::panic::catch_unwind(crate::plugins::services::hides_typing).unwrap_or(false);
     if HIDING.swap(hide, Ordering::Relaxed) != hide {
         crate::log(if hide { "typing: hidden from Discord" } else { "typing: shown again" });
@@ -86,7 +81,5 @@ unsafe extern "C" fn note_typing(client: usize, kind: usize, channel: usize, dra
     if hide {
         return;
     }
-    if let Some(hook) = HOOK.get() {
-        hook.call(client, kind, channel, draft, len, flag, x, y);
-    }
+    TYPING_NOTE.original().call(client, kind, channel, draft, len, flag, x, y);
 }

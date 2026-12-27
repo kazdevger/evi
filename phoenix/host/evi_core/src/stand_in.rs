@@ -15,15 +15,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
-
-use retour::GenericDetour;
+use std::sync::RwLock;
 
 use crate::log;
+use crate::phx::WEB_REQUEST_NEW;
 use crate::scan::Image;
-
-type NewFn = unsafe extern "C" fn(*mut u8, *const u8, u8, *const u8, usize) -> *mut u8;
-static HOOK: OnceLock<GenericDetour<NewFn>> = OnceLock::new();
 
 /// Attachment id -> (plugin, kept file's name)
 static INDEX: RwLock<Option<HashMap<u64, (String, String)>>> = RwLock::new(None);
@@ -73,7 +69,7 @@ pub fn find(img: &Image) -> Result<usize, String> {
 pub unsafe fn install(img: &Image) -> Result<(), String> {
     let f = find(img)?;
     load_index();
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, NewFn>(f), hook as NewFn)?;
+    WEB_REQUEST_NEW.install(f, web_request_new_hook)?;
     let n = INDEX.read().ok().and_then(|g| g.as_ref().map(|m| m.len())).unwrap_or(0);
     log(&format!("stand-in: Phoenix's requests are built at {:#x}; {n} kept attachments stand in for Discord's", f - img.base));
     Ok(())
@@ -129,8 +125,8 @@ pub fn attachment_id(url: &[u8]) -> Option<u64> {
     std::str::from_utf8(id).ok()?.parse().ok()
 }
 
-unsafe extern "C" fn hook(out: *mut u8, method: *const u8, flag: u8, ptr: *const u8, len: usize) -> *mut u8 {
-    let orig = HOOK.get().unwrap();
+unsafe extern "C" fn web_request_new_hook(out: *mut u8, method: *const u8, flag: u8, ptr: *const u8, len: usize) -> *mut u8 {
+    let orig = WEB_REQUEST_NEW.original();
     if !ptr.is_null() && (40..2048).contains(&len) {
         let url = std::slice::from_raw_parts(ptr, len);
         if let Some(id) = attachment_id(url) {

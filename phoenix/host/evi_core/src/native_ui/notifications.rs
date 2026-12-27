@@ -1,12 +1,10 @@
 //! Intercepts Phoenix message notification sound submissions. Found via Phoenix's
 //! "notification sound: playing" log string (scans.rs) and detoured directly.
 use super::*;
+use crate::phx::NOTIFICATION_SOUND_PLAY;
 use evi_plugin::extensions::MessageTone;
-use retour::GenericDetour;
 use std::{mem::MaybeUninit, ptr};
 
-type SubmitFn = unsafe extern "C" fn(*const u8, *mut u8);
-static HOOK: OnceLock<GenericDetour<SubmitFn>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn available() -> bool {
@@ -56,7 +54,7 @@ fn scan_submit(img: &Image) -> Result<usize, String> {
 
 pub(crate) unsafe fn install(img: &Image) -> Result<(), String> {
     let target = find(img)?;
-    crate::hook::install(&HOOK, std::mem::transmute::<usize, SubmitFn>(target), submit as SubmitFn).map_err(|e| format!("notification {e}"))?;
+    NOTIFICATION_SOUND_PLAY.install(target, notification_sound_play_hook).map_err(|e| format!("notification {e}"))?;
     READY.store(true, Ordering::Release);
     Ok(())
 }
@@ -103,8 +101,8 @@ unsafe fn adapt(source: *const u8, choice: MessageTone, level: u8) -> Option<Rec
     Some(copy)
 }
 
-unsafe extern "C" fn submit(record: *const u8, app: *mut u8) {
-    let orig = HOOK.get().unwrap();
+unsafe extern "C" fn notification_sound_play_hook(record: *const u8, app: *mut u8) {
+    let orig = NOTIFICATION_SOUND_PLAY.original();
     let changed = std::panic::catch_unwind(|| {
         READY.load(Ordering::Acquire)
             .then(crate::plugins::services::sounds::notification)

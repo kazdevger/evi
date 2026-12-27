@@ -1,19 +1,17 @@
 //! Phoenix expression picker hosted menu rows (0xe8) and favorite star observation.
 use super::*;
 use crate::{
-    gpui_abi::{self, DynVt, OwnedRc, PhxString, RcOwner},
+    phx::{
+        abi::{self, DynVt, OwnedRc},
+        GifMenuFn, GifPicker, PhxString, SharedString, GIF_PICKER_BIND_ROW, GIF_PICKER_IS_FAVORITE, GIF_PICKER_NEW_ROW, GIF_PICKER_PUSH_ROW, GIF_PICKER_RESULTS_MENU,
+        GIF_PICKER_SEARCH_MENU,
+    },
     plugins::services::gifs::{self, Pick},
 };
 use evi_plugin::{extensions::Gif, links::{gif_share, public_gif}};
 use std::{mem::size_of_val, panic::catch_unwind, sync::OnceLock};
 
 static READY: AtomicBool = AtomicBool::new(false);
-const SELECTED: usize = 0x0e34_5508;
-const SEARCH: usize = 0x02f8_3f19;
-const RESULTS: usize = 0x02f8_40e0;
-const NEW: usize = 0x0da7_fca0;
-const BIND: usize = 0x02fb_b5ac;
-const PUSH: usize = 0x0da8_04f2;
 const MENU: usize = 0xb0;
 const ROW: usize = 0xe8;
 const HANDLER: usize = 0x38;
@@ -30,11 +28,11 @@ pub(super) fn group() -> Group {
         name: "native_gif_picker",
         active: &READY,
         layout: Layout { moves: &[&[0x02f2_4bc1]], ..Default::default() },
-        uses: &[NEW, BIND, PUSH],
+        uses: &[GIF_PICKER_NEW_ROW.was, GIF_PICKER_BIND_ROW.was, GIF_PICKER_PUSH_ROW.was],
         sites: vec![
-            Site::new(0x02f2_4bde, SELECTED, star as *const ()),
-            Site::new(0x0300_f011, SEARCH, search as *const ()),
-            Site::new(0x0302_9e51, RESULTS, results as *const ()),
+            Site::new(0x02f2_4bde, GIF_PICKER_IS_FAVORITE.was, gif_picker_is_favorite_hook as *const ()),
+            Site::new(0x0300_f011, GIF_PICKER_SEARCH_MENU.was, gif_picker_search_menu_hook as *const ()),
+            Site::new(0x0302_9e51, GIF_PICKER_RESULTS_MENU.was, gif_picker_results_menu_hook as *const ()),
         ],
         hook: None,
         data: &[
@@ -94,14 +92,13 @@ unsafe fn tile(key: *const PhxString) -> Option<Gif> {
     let text = |offset| link_of(&*row.add(offset).cast::<PhxString>());
     let src = [SRC, FULL].into_iter().filter_map(text).find(|s| public_gif(s));
     let url = link_of(&*key)?;
-    let (width, height) = (gpui_abi::rd::<u32>(row, 0x78), gpui_abi::rd::<u32>(row, 0x7c));
+    let (width, height) = (abi::rd::<u32>(row, 0x78), abi::rd::<u32>(row, 0x7c));
     let (width, height) = if width > 16384 || height > 16384 { (0, 0) } else { (width, height) };
     Some(Gif { url: url.into(), src: src.filter(|s| *s != url).map(str::to_owned), width, height })
 }
 
-unsafe extern "C" fn star(set: usize, key: *const PhxString) -> u8 {
-    let check: unsafe extern "C" fn(usize, *const PhxString) -> u8 = std::mem::transmute(at(SELECTED));
-    let yes = check(set, key);
+unsafe extern "C" fn gif_picker_is_favorite_hook(set: usize, key: *const PhxString) -> u8 {
+    let yes = GIF_PICKER_IS_FAVORITE.get()(set, key);
     let _ = catch_unwind(|| {
         if available() && !key.is_null() && crate::discord::confirmed().is_some() {
             gifs::observe_with(yes != 0, || tile(key));
@@ -123,13 +120,13 @@ unsafe extern "C" fn clicked(data: *const *const Pick, _event: usize, _window: u
 unsafe extern "C" fn once(data: *mut *mut Pick, event: usize, window: usize, app: usize) {
     let _ = catch_unwind(|| {
         clicked(data as *const *const Pick, event, window, app);
-        gpui_abi::drop_boxed(data);
+        abi::drop_boxed(data);
     });
 }
 
 fn table() -> *const usize {
     static VTABLE: OnceLock<DynVt> = OnceLock::new();
-    VTABLE.get_or_init(|| gpui_abi::make_vtable::<Pick>(once as *const () as usize, clicked as *const () as usize)).0.as_ptr()
+    VTABLE.get_or_init(|| abi::make_vtable::<Pick>(once as *const () as usize, clicked as *const () as usize)).0.as_ptr()
 }
 
 unsafe fn append(menu_out: *mut u8, pick: Pick) {
@@ -137,36 +134,32 @@ unsafe fn append(menu_out: *mut u8, pick: Pick) {
     let id = format!("evi-gif-{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
     let (mut label, mut item, mut binding, mut updated) = ([0u64; 3], [0u64; ROW / 8], [0u64; 7], [0u64; MENU / 8]);
     let Some(owner) = OwnedRc::new(pick) else { return };
-    menu::smol(label.as_mut_ptr().cast(), owner.data().label());
-    let new: unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u64) -> *mut u8 = std::mem::transmute(at(NEW));
-    let bind: unsafe extern "C" fn(*mut u64, *mut u8, *mut RcOwner<Pick>, *const usize) -> *mut u8 = std::mem::transmute(at(BIND));
-    let push: unsafe extern "C" fn(*mut u64, *mut u8, *mut u8) -> *mut u8 = std::mem::transmute(at(PUSH));
+    SharedString::write(label.as_mut_ptr().cast(), owner.data().label());
     let row = item.as_mut_ptr().cast();
-    new(row, id.as_ptr(), id.len(), label.as_mut_ptr());
-    bind(binding.as_mut_ptr(), row.add(HANDLER), owner.into_raw(), table());
+    GifPicker::new_row(row, &id, &mut label);
+    GifPicker::bind_row(&mut binding, row.add(HANDLER), owner.into_raw().cast(), table());
     std::ptr::copy_nonoverlapping(binding.as_ptr().cast::<u8>(), row.add(HANDLER), size_of_val(&binding));
-    push(updated.as_mut_ptr(), menu_out, row);
+    GifPicker::push_row(&mut updated, menu_out, row);
     std::ptr::copy_nonoverlapping(updated.as_ptr().cast::<u8>(), menu_out, MENU);
 }
 
-unsafe fn build(place: usize, out: *mut u8, link: *const PhxString) -> *mut u8 {
+unsafe fn build(original: GifMenuFn, out: *mut u8, link: *const PhxString) -> *mut u8 {
     let picks = catch_unwind(|| {
         if !available() || link.is_null() { return vec![]; }
         link_of(&*link).map(gifs::menu).unwrap_or_default()
     })
     .unwrap_or_default();
-    let original: unsafe extern "C" fn(*mut u8, *const PhxString) -> *mut u8 = std::mem::transmute(at(place));
     let result = original(out, link);
     let _ = catch_unwind(|| for pick in picks { append(out, pick); });
     result
 }
 
-unsafe extern "C" fn results(out: *mut u8, link: *const PhxString) -> *mut u8 {
-    build(RESULTS, out, link)
+unsafe extern "C" fn gif_picker_results_menu_hook(out: *mut u8, link: *const PhxString) -> *mut u8 {
+    build(GIF_PICKER_RESULTS_MENU.get(), out, link)
 }
 
-unsafe extern "C" fn search(out: *mut u8, link: *const PhxString) -> *mut u8 {
-    build(SEARCH, out, link)
+unsafe extern "C" fn gif_picker_search_menu_hook(out: *mut u8, link: *const PhxString) -> *mut u8 {
+    build(GIF_PICKER_SEARCH_MENU.get(), out, link)
 }
 
 #[test]
@@ -186,7 +179,7 @@ fn picker_only_copies_bounded_public_fields() {
         kind: 1,
     };
     assert_eq!(std::mem::size_of::<Fake>(), 0x88);
-    assert_eq!(std::mem::size_of::<RcOwner<Pick>>(), 24);
+    assert_eq!(std::mem::size_of::<abi::RcOwner<Pick>>(), 24);
     let read = |f: &Fake| unsafe { tile(f.fields.as_ptr().add(1)) };
     let gif = read(&row).unwrap();
     assert_eq!((gif.width, gif.height), (180, 90));

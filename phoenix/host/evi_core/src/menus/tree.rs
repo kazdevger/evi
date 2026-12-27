@@ -1,7 +1,10 @@
 //! Each native menu owns an immutable binding. The outer Rc and its drop glue match Phoenix,
 //! while the boxed binding and strings stay in this DLL. No plugin fn pointer outlives registration.
 use super::*;
-use crate::gpui_abi::{self, DynVt, OwnedRc};
+use crate::phx::{
+    abi::{self, DynVt, OwnedRc},
+    PhxMemory,
+};
 use evi_plugin::{links::Destination, MenuItem};
 use std::{ops::Deref, panic::catch_unwind, sync::OnceLock};
 
@@ -35,7 +38,7 @@ pub(super) fn ready(m: &Make, size: usize) -> bool {
 pub(super) unsafe fn release(more: &[Vec<u64>]) {
     if MAKE.get().is_some_and(|m| ready(m, ITEM.load(Ordering::Relaxed))) {
         for it in more {
-            native::drop_items(it.as_ptr().cast_mut().cast(), 1);
+            Menu::drop_items(it.as_ptr().cast_mut().cast(), 1);
         }
     }
 }
@@ -96,7 +99,7 @@ unsafe extern "C" fn press(data: *const *const Binding, _window: usize, app: usi
 unsafe extern "C" fn press_once(data: *mut *mut Binding, window: usize, app: usize) {
     let _ = catch_unwind(|| {
         press(data as *const *const Binding, window, app);
-        gpui_abi::drop_boxed(data);
+        abi::drop_boxed(data);
     });
 }
 
@@ -128,7 +131,7 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
         if rows.is_empty() || rows.len() > 32 {
             return None;
         }
-        let ptr = native::allocate(native::ITEM * rows.len());
+        let ptr = PhxMemory::alloc(native::ITEM * rows.len(), 8);
         if ptr.is_null() {
             return None;
         }
@@ -154,7 +157,7 @@ unsafe extern "C" fn children(out: *mut Rows, data: *const *const Binding, _app:
 
 unsafe extern "C" fn children_once(out: *mut Rows, data: *mut *mut Binding, app: usize) -> *mut Rows {
     let out = children(out, data as *const *const Binding, app);
-    gpui_abi::drop_boxed(data);
+    abi::drop_boxed(data);
     out
 }
 
@@ -164,9 +167,9 @@ fn table(branch: bool) -> usize {
     let vt = if branch { &BRANCH } else { &ACTION };
     vt.get_or_init(|| {
         if branch {
-            gpui_abi::make_vtable::<Binding>(children_once as *const () as usize, children as *const () as usize)
+            abi::make_vtable::<Binding>(children_once as *const () as usize, children as *const () as usize)
         } else {
-            gpui_abi::make_vtable::<Binding>(press_once as *const () as usize, press as *const () as usize)
+            abi::make_vtable::<Binding>(press_once as *const () as usize, press as *const () as usize)
         }
     }) as *const DynVt as usize
 }
@@ -225,7 +228,7 @@ pub(super) unsafe fn build(m: &Make, plugin: String, n: usize, entry: Entry, tar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpui_abi::RcOwner;
+    use crate::phx::abi::RcOwner;
     use std::mem::size_of;
 
     #[test]
