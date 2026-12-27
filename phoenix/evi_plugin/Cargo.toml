@@ -36,3 +36,8 @@ crate-type = ["cdylib"]
 name = "tree"
 path = "examples/tree.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "messages"
+path = "examples/messages.rs"
+crate-type = ["cdylib"]

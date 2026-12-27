@@ -136,6 +136,23 @@ fn toolbar_through_plugin_dll() {
 }
 
 #[test]
+#[ignore = "set EVI_PLUGIN to the messages example DLL"]
+fn composer_icon_through_plugin_dll() {
+    let _guard = crate::data::TEST_APPDATA.lock().unwrap_or_else(|e| e.into_inner());
+    let dll = std::env::var_os("EVI_PLUGIN").unwrap();
+    let id = "composer-example";
+    let _unload = UnloadGuard::new([id]);
+    plugins::load(id, Path::new(&dll)).unwrap();
+    let icons = composer_icons().unwrap();
+    assert_eq!(icons.len(), 1);
+    let icon = Glyph { image: icons[0].image.clone(), argb: Some(0xffffffff), fallback: None };
+    let mark = plugins::people::Mark::glyph(&icon, id).unwrap();
+    assert!(mark.pixels.data().iter().any(|&b| b != 0));
+    let anchor = evi_plugin::extensions::HeaderAnchor { window: 0, left: 20, top: 15, right: 60, bottom: 55 };
+    assert_eq!(mount_icon_pressed(Mount::ComposerActions, &icons[0], anchor), Some(Reply::Handled));
+}
+
+#[test]
 fn message_menus_forward_only_target_ids() {
     let line = evi_plugin::ui_line(&["message", "12", "13", "14", "15"]);
     assert_eq!(message_ids(13, &line), json!({ "channel_id": "12", "id": "13", "guild_id": "15" }));

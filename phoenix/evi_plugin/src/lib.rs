@@ -16,6 +16,7 @@
 //! - `timer`: a timer it set (`Evi::timer`) is due.
 //! - `person`: lines under names and icons beside names, badges and timestamps. See [`Place`]
 //!   for the rows Evi can find and [`Slot`] for where a plugin can put an icon.
+//! - [`api`] has what a plugin can do in Discord under one name each: `api::Voice::join(evi, ..)`.
 //! - [`data`] works with JSON from existing callbacks.
 //! - [`extensions`] covers optional commands, views and other host services. The host has to
 //!   advertise each one. An older host can still use the rest of the plugin.
@@ -81,6 +82,7 @@
 
 /// JSON support available to store plugins without their own Cargo manifest.
 pub use serde_json;
+pub mod api;
 pub mod data;
 pub mod extensions;
 pub mod links;
