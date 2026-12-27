@@ -255,13 +255,14 @@ pub(crate) fn chat_laid_out(channel: u64) {
     }
 }
 
+pub(crate) fn open_channel() -> Option<u64> {
+    Some(CHATS.lock().unwrap_or_else(|e| e.into_inner()).open).filter(|&channel| channel != 0)
+}
+
 /// The channel open in Phoenix's main window (on Friends and the like: the last one), and whether
 /// it's a DM, once Discord has said. None before a chat was open for the account shown.
 pub fn here() -> Option<(String, Option<bool>)> {
-    let channel = CHATS.lock().unwrap_or_else(|e| e.into_inner()).open;
-    if channel == 0 {
-        return None;
-    }
+    let channel = open_channel()?;
     let dm = if crate::discord::known_guild(channel).is_some() {
         Some(false)
     } else {

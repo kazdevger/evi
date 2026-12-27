@@ -939,13 +939,16 @@ impl Evi {
         self.host_has(std::mem::offset_of!(Host, voice)) && unsafe { ((*self.host).voice)((*self.host).ctx, Str::new(&v.line())) }
     }
     /// Puts text into the open chat's message box at the caret, in place of what's selected, as
-    /// typing it would. Nothing is sent. On hosts that ask first, true means queued for approval.
+    /// typing it would. Nothing is sent. Right after a press on something of the plugin's own it goes
+    /// in at once, one for each press. Any other time Evi asks the person first, once for the plugin,
+    /// and true means it's on its way or asked about. Up to 4,000 characters of plain text.
     /// Use `extensions::Action::InsertComposer` for a completion event (`Feature::Compose`).
     pub fn insert_text(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), false) }
     }
     /// Puts `text` in place of everything in the open chat's message box ("" empties it).
-    /// Nothing is sent. False as for `insert_text`.
+    /// Nothing is sent. This always needs the person's yes, also after a press, as it takes away what
+    /// they typed.
     pub fn set_draft(&self, text: &str) -> bool {
         self.host_has(std::mem::offset_of!(Host, compose)) && unsafe { ((*self.host).compose)((*self.host).ctx, Str::new(text), true) }
     }

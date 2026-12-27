@@ -1,6 +1,9 @@
 //! A chat: opening it, its messages, what's read and what you type in it.
-use super::{Anchor, Checked, ClientRef, Div, PhxString, RetainedDiv, Scanned};
-use crate::hook::Detour;
+use super::{Anchor, Checked, ClientRef, Div, Entity, PhxString, RetainedDiv, Scanned};
+use crate::{
+    hook::Detour,
+    native_ui::{compose, offset},
+};
 use std::ffi::c_void;
 
 /// `(client, channel, _, _, jump, to)`: not called for a thread beside the chat, nor after a reconnect
@@ -10,6 +13,18 @@ pub(crate) static CHANNEL_OPEN: Detour<OpenFn> = Detour::new();
 /// `(client, key, its length, record: Option<String>)`
 pub(crate) type StoreFn = unsafe extern "C" fn(ClientRef, *const u8, usize, *const PhxString);
 pub(crate) static DRAFTS_STORE: Detour<StoreFn> = Detour::new();
+
+/// `(out, pane, channel, context)`: the first thing the composer's builder does, for the chat it's under
+pub(crate) const COMPOSER_PREPARE: Anchor<unsafe extern "C" fn(*mut c_void, *mut u8, u64, *const *mut u8) -> *mut c_void> = Anchor::new(0x0613_e4ce);
+
+pub(crate) struct Composer;
+
+impl Composer {
+    /// The message box of a chat's pane: a `RichText`. There while the pane is
+    pub(crate) unsafe fn text(pane: *mut u8) -> Entity {
+        pane.add(offset(compose::PANE_BOX, 0x1aa8) as usize).cast::<Entity>().read()
+    }
+}
 
 /// `(link, its length, app)`
 pub(crate) static NAVIGATION_OPEN_LINK: Scanned<unsafe extern "C" fn(*const u8, usize, usize)> = Scanned::new();

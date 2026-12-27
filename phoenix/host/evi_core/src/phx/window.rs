@@ -1,12 +1,67 @@
 //! GPUI's app and its windows.
 use super::{Anchor, Scanned};
-use std::ffi::c_void;
+use crate::native_ui::{compose, offset};
+use std::{
+    ffi::c_void,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// `(app, id's low half, high half)`
 pub(crate) const APP_NOTIFY: Anchor<unsafe extern "C" fn(*mut u8, u32, u32)> = Anchor::new(0x0b92_9330);
 /// The thread-local the zoom is in, and what reads such a one
 pub(crate) const APP_ZOOM: Anchor<*const c_void> = Anchor::new(0x143f_fa10);
 pub(crate) const APP_ZOOM_GET: Anchor<unsafe extern "C" fn(*const c_void) -> f32> = Anchor::new(0x0d3a_bb80);
+
+/// `(app, entity, its type's name, the name's length, a closure's data, its table)`: lends the entity to
+/// the closure, then has everything that hangs on it hear of the change
+pub(crate) const APP_UPDATE_ENTITY: Anchor<unsafe extern "C" fn(*mut u8, *const Entity, *const u8, usize, *mut c_void, *const ClosureTable)> = Anchor::new(0x0b92_7da0);
+/// `(entities, id's low half, high half)`: null for one that's gone or lent out
+pub(crate) const ENTITY_MAP_GET: Anchor<unsafe extern "C" fn(*mut u8, u32, u32) -> *mut u8> = Anchor::new(0x0b8e_d1a0);
+
+/// GPUI's `Entity`: its id, a weak handle to where they're counted, its type
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Entity {
+    id: u64,
+    counts: *const [AtomicUsize; 2],
+    of: [u64; 2],
+}
+
+/// GPUI's `Context`: the app, and a weak handle to the entity it's about
+#[repr(C)]
+pub(crate) struct Context {
+    app: *mut u8,
+    entity: Entity,
+}
+
+impl Context {
+    /// The handle counts as one more, as Phoenix takes and drops copies of it. There's always the app's
+    /// own, so it never gets to 0
+    unsafe fn with<R>(app: *mut u8, entity: &Entity, f: impl FnOnce(&mut Self) -> R) -> R {
+        let weak = (entity.counts as usize != usize::MAX).then(|| &(*entity.counts)[1]);
+        if let Some(weak) = weak {
+            weak.fetch_add(1, Ordering::Relaxed);
+        }
+        let r = f(&mut Self { app, entity: *entity });
+        if let Some(weak) = weak {
+            weak.fetch_sub(1, Ordering::Release);
+        }
+        r
+    }
+}
+
+/// The table of a `&mut dyn FnMut`
+#[repr(C)]
+pub(crate) struct ClosureTable {
+    drop: usize,
+    size: usize,
+    align: usize,
+    call_once: unsafe extern "C" fn(*mut c_void, *mut u8, *const c_void, *mut u8),
+    call_mut: unsafe extern "C" fn(*mut c_void, *mut u8, *const c_void, *mut u8),
+}
+
+/// What a closure of Evi's gets: the entity's state and its context
+type Change<'a> = &'a mut dyn FnMut(*mut u8, &mut Context);
 
 pub(crate) struct App;
 
@@ -15,6 +70,29 @@ impl App {
     /// changes it
     pub(crate) unsafe fn borrowed(app: *mut u8) -> isize {
         app.cast::<isize>().sub(1).read()
+    }
+
+    /// Only while nothing has the App. The entity is there and can be changed
+    pub(crate) unsafe fn has(app: *mut u8, entity: &Entity) -> bool {
+        let entities = app.add(offset(compose::APP_ENTITIES, 0x28) as usize);
+        !ENTITY_MAP_GET.get()(entities, entity.id as u32, (entity.id >> 32) as u32).is_null()
+    }
+
+    /// On Phoenix's UI thread, while nothing has the App and it `has` the entity: otherwise GPUI panics,
+    /// and that closes Discord
+    pub(crate) unsafe fn update_entity(app: *mut u8, entity: &Entity, change: Change) {
+        struct Call<'a, 'b>(&'a Entity, Change<'b>);
+        unsafe extern "C" fn call(data: *mut c_void, state: *mut u8, _: *const c_void, app: *mut u8) {
+            let Call(entity, change) = &mut *data.cast::<Call>();
+            Context::with(app, entity, |cx| change(state, cx));
+        }
+        static TABLE: ClosureTable = ClosureTable { drop: 0, size: size_of::<Call>(), align: align_of::<Call>(), call_once: call, call_mut: call };
+        const NAME: &str = "evi";
+        // As `RefCell::borrow_mut` does
+        let count = app.cast::<isize>().sub(1);
+        count.write(-1);
+        APP_UPDATE_ENTITY.get()(app, entity, NAME.as_ptr(), NAME.len(), std::ptr::from_mut(&mut Call(entity, change)).cast(), &TABLE);
+        count.write(0);
     }
 
     /// The view `id` is drawn again
@@ -141,5 +219,17 @@ mod tests {
             let g = c.borrow_mut();
             assert_eq!((App::borrowed(at), g.0[0]), (-1, 7));
         }
+    }
+
+    #[test]
+    fn a_context_gives_its_handle_back() {
+        let counts = [AtomicUsize::new(1), AtomicUsize::new(3)];
+        let entity = Entity { id: 0x5_0000_0007, counts: &counts, of: [1, 2] };
+        let app = 0x1000 as *mut u8;
+        let inside = unsafe { Context::with(app, &entity, |cx| (cx.app, cx.entity.id, counts[1].load(Ordering::Relaxed))) };
+        assert_eq!(inside, (app, entity.id, 4));
+        assert_eq!((counts[0].load(Ordering::Relaxed), counts[1].load(Ordering::Relaxed)), (1, 3));
+        // `Weak::new()`, which has no counts
+        unsafe { Context::with(app, &Entity { counts: usize::MAX as *const _, ..entity }, |_| ()) };
     }
 }

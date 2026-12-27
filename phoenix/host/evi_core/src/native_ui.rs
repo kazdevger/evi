@@ -25,6 +25,7 @@ pub(crate) mod above_composer;
 pub(crate) mod blur;
 pub(crate) mod channels;
 pub(crate) mod client_ops;
+pub(crate) mod compose;
 pub(crate) mod composer_actions;
 pub(crate) mod custom_status;
 pub(crate) mod discord_ops;
@@ -365,6 +366,7 @@ fn groups() -> Vec<Group> {
         mounts::members_group(),
         mounts::panel_group(),
         above_composer::group(),
+        compose::group(),
         gifs::group(),
         viewer::group(),
         labels::group(),
@@ -604,6 +606,7 @@ pub(crate) unsafe fn finalize(img: &Image) {
                 | "native_member_line"
                 | "native_panel_line"
                 | "native_above_composer"
+                | "native_compose"
                 | "native_stream_entries"
         ) {
             crate::host::able(entry.name, ok);

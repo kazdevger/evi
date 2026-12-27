@@ -283,6 +283,7 @@ pub enum Voice { ToggleMute, ToggleDeafen, Leave }
 #[non_exhaustive]
 pub enum Action {
     Choose { title: String, message: String, choices: Vec<Choice> },
+    /// `Evi::insert_text`, with `Event::Completed` once the text is in the box or why it isn't.
     InsertComposer(String),
     /// Right after the user's click on something of the plugin's own it copies at once. Any other
     /// time Evi asks first.
